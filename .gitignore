@@ -5,6 +5,9 @@
 # Miscellaneous
 *.class
 *.log
+*.cvpn
+CustomVPN.zip
+backup.zip
 *.pyc
 *.swp
 .DS_Store

@@ -20,7 +20,73 @@ const _nativeApplicationKeys = {
   'zashboardInApp',
 };
 
+typedef _MenuProxyStep = ({Group group, Proxy proxy});
+typedef _MenuServerRow = ({
+  Proxy proxy,
+  Group group,
+  List<_MenuProxyStep> path,
+  bool selected,
+  String? activeServer,
+});
+
 extension _NativeMenuController on _MenubarViewState {
+  Map<String, _MenuServerRow> _nativeServerRows({bool reserve = false}) {
+    final groups = ref.read(groupsProvider);
+    final mode = ref.read(patchClashConfigProvider).mode;
+    final root = reserve
+        ? groups.getGroup(reserveVpn)
+        : mode == Mode.global
+            ? groups.getGroup(GroupName.GLOBAL.name)
+            : groups.getGroup(_vpnTarget ?? '') ?? _vpnGroups.firstOrNull;
+    if (root == null) return {};
+
+    final rows = <String, _MenuServerRow>{};
+    final generated = _generatedVpnGroups;
+    void visit(Group group, List<_MenuProxyStep> path, bool active) {
+      if (group.type != GroupType.Selector) {
+        final leaf = groups.resolveToLeafProxy(group.name);
+        final row = (
+          proxy: Proxy(name: group.name, type: group.type.value),
+          group: group,
+          path: path,
+          selected: active,
+          activeServer: leaf == group.name ? null : leaf,
+        );
+        if (active || !rows.containsKey(group.name)) rows[group.name] = row;
+        return;
+      }
+      final current = group.realNow.isNotEmpty
+          ? group.realNow
+          : ref.read(getSelectedProxyNameProvider(group.name));
+      for (final proxy in group.all) {
+        if (generated.contains(proxy.name) ||
+            proxy.name.startsWith('$bestVpn / ') ||
+            !reserve && proxy.name.startsWith(reservePrefix)) continue;
+        final nested = groups.getGroup(proxy.name);
+        final selected = active && current == proxy.name;
+        final next = [...path, (group: group, proxy: proxy)];
+        if (nested != null) {
+          if (nested.hidden != true &&
+              nested.name != group.name &&
+              !path.any((step) => step.group.name == nested.name)) {
+            visit(nested, next, selected);
+          }
+        } else if (selected || !rows.containsKey(proxy.name)) {
+          rows[proxy.name] = (
+            proxy: proxy,
+            group: group,
+            path: next,
+            selected: selected,
+            activeServer: null,
+          );
+        }
+      }
+    }
+
+    visit(root, [], mode != Mode.direct);
+    return rows;
+  }
+
   void _scheduleNativeState() {
     if (!nativeMenu.attached || _nativeStateScheduled) return;
     _nativeStateScheduled = true;
@@ -57,12 +123,43 @@ extension _NativeMenuController on _MenubarViewState {
     };
   }
 
+  List<Map<String, Object?>> _nativeGroups(Map<String, _MenuServerRow> servers,
+          {bool reserve = false}) =>
+      [
+        if (servers.isNotEmpty)
+          {
+            'id': 'servers',
+            'selectable': true,
+            'servers': [
+              for (final row in servers.values)
+                {
+                  'name': row.proxy.name,
+                  'label': reserve
+                      ? originalReserveName(row.proxy.name)
+                      : row.proxy.name,
+                  'type': row.proxy.type,
+                  'selected': row.selected,
+                  'selectable': row.path.isNotEmpty,
+                  'activeServer': row.activeServer,
+                  'delay': ref.read(getDelayProvider(
+                      proxyName: row.proxy.name, testUrl: row.group.testUrl)),
+                }
+            ],
+          },
+      ];
+
   Map<String, Object?> _nativeSnapshot() {
     final config = ref.read(patchClashConfigProvider);
     final app = ref.read(appSettingProvider);
     final theme = ref.read(themeSettingProvider);
     final runTime = ref.read(runTimeProvider);
     final rawRules = globalState.lastRuntimeConfig?['rule'] as List? ?? [];
+    final servers = _nativeServerRows();
+    final mainGroups = _nativeGroups(servers);
+    final reserveServers = _nativeServerRows(reserve: true);
+    final slots = ref.read(menuVpnSlotsProvider);
+    final reserveProfile =
+        ref.read(profilesProvider).getProfile(slots.profileId);
     return {
       'protocolVersion': 1,
       'revision': nativeMenu.nextRevision(),
@@ -113,29 +210,56 @@ extension _NativeMenuController on _MenubarViewState {
           }
       ],
       'currentProfileId': ref.read(currentProfileProvider)?.id,
+      'reserveEnabled': slots.enabled,
+      'dependencyBusy': _dependencyBusy,
+      'dependencyMessage': _dependencyMessage ??
+          slots.loadError ??
+          ref.read(menuDependenciesProvider).loadError,
+      'vpnSlots': [
+        {
+          'id': 'main',
+          'name': 'MAIN',
+          'enabled': _vpnRunning,
+          'profileId': ref.read(currentProfileProvider)?.id,
+          'server': servers.values
+              .where((row) => row.selected)
+              .firstOrNull
+              ?.proxy
+              .name,
+          'groups': mainGroups
+        },
+        {
+          'id': 'reserve',
+          'name': 'RESERV',
+          'enabled': slots.enabled,
+          'profileId': slots.profileId,
+          'server': reserveServers.values
+                  .where((row) => row.selected)
+                  .firstOrNull
+                  ?.proxy
+                  .name ??
+              slots.selectedMap.values.firstOrNull,
+          'groups': slots.enabled
+              ? _nativeGroups(reserveServers, reserve: true)
+              : <Object>[]
+        },
+      ],
+      'siteRouteOptions': [
+        for (final route in SiteRoute.values)
+          if (slots.enabled && reserveProfile != null ||
+              !{SiteRoute.reserve, SiteRoute.best}.contains(route))
+            {'id': route.name, 'name': route.label}
+      ],
+      'appRouteOptions': [
+        for (final route in AppRoute.values)
+          if (slots.enabled && reserveProfile != null ||
+              !{AppRoute.reserve, AppRoute.best}.contains(route))
+            {'id': route.name, 'name': route.label}
+      ],
       'profiles': [
         for (final p in ref.read(profilesProvider)) _nativeProfile(p)
       ],
-      'groups': [
-        for (final group in _vpnGroups)
-          {
-            'id': group.name,
-            'selectable': group.type == GroupType.Selector,
-            'servers': [
-              for (final node in group.all)
-                {
-                  'name': node.name,
-                  'type': node.type,
-                  'selected':
-                      (ref.read(getSelectedProxyNameProvider(group.name)) ??
-                              group.realNow) ==
-                          node.name,
-                  'delay': ref.read(getDelayProvider(
-                      proxyName: node.name, testUrl: group.testUrl)),
-                }
-            ]
-          }
-      ],
+      'groups': mainGroups,
       'routes': [
         for (final service in zapretRoutes)
           {
@@ -144,7 +268,9 @@ extension _NativeMenuController on _MenubarViewState {
               for (final path in ServicePath.values)
                 {
                   'id': path.name,
-                  'name': path == ServicePath.vpn ? 'VPN' : 'Zapret',
+                  'name': path == ServicePath.vpn
+                      ? _serviceVpnLabel(service)
+                      : 'Zapret',
                   'available': path == ServicePath.zapret
                       ? _zapretRunning
                       : _vpnRunning && _vpnTarget != null,
@@ -176,7 +302,16 @@ extension _NativeMenuController on _MenubarViewState {
             'id': rule.domain,
             'name': rule.domain,
             'route': rule.route.name,
-            'target': rule.route.label
+            'target': rule.route.label,
+            'dependencies':
+                ref.read(menuDependenciesProvider).hosts(rule.domain),
+            'dependencyConflict': ref
+                .read(menuDependenciesProvider)
+                .conflictingHosts(_sites.rules, reserveEnabled: slots.enabled)
+                .any((host) => ref
+                    .read(menuDependenciesProvider)
+                    .hosts(rule.domain)
+                    .contains(host)),
           }
       ],
       'apps': [
@@ -234,6 +369,18 @@ extension _NativeMenuController on _MenubarViewState {
         case 'state':
           return _nativeSnapshot();
         case 'opened':
+          if (_vpnRunning && !_applyingRules && _dependencyBusy == null) {
+            final stale = _sites.rules
+                .where((rule) =>
+                    rule.route != SiteRoute.block &&
+                    rule.route != SiteRoute.direct &&
+                    !ref.read(menuDependenciesProvider).isFresh(rule.domain) &&
+                    (_dependencyAttempts[rule.domain]?.isBefore(DateTime.now()
+                            .subtract(const Duration(minutes: 30))) ??
+                        true))
+                .firstOrNull;
+            if (stale != null) _queueDependencyScan(stale);
+          }
           if (ref.read(initProvider) &&
               ref.read(currentPageLabelProvider) == PageLabel.proxies) {
             unawaited(_pingNodes());
@@ -381,16 +528,49 @@ extension _NativeMenuController on _MenubarViewState {
       case 'pingNodes':
         unawaited(_pingNodes());
       case 'server':
-        final group = _vpnGroups.firstWhere((g) => g.name == args['group']);
-        if (group.type != GroupType.Selector) {
+        final row =
+            _nativeServerRows(reserve: args['slot'] == 'reserve')[value];
+        if (args['group'] != 'servers' || row == null || row.path.isEmpty) {
           throw StateError('Группа выбирает сервер автоматически');
         }
-        await _selectNode(group, group.all.firstWhere((n) => n.name == value));
+        _invalidateChecks();
+        final profileId = ref.read(currentProfileProvider)?.id;
+        try {
+          for (final step in row.path.reversed) {
+            if (ref.read(currentProfileProvider)?.id != profileId) break;
+            if (step.group.realNow != step.proxy.name) {
+              await globalState.appController.changeProxy(
+                groupName: step.group.name,
+                proxyName: step.proxy.name,
+                requireSuccess: true,
+              );
+            }
+            if (ref.read(currentProfileProvider)?.id != profileId) break;
+            globalState.appController.updateCurrentSelectedMap(
+              step.group.name,
+              step.proxy.name,
+            );
+          }
+        } finally {
+          await globalState.appController.updateGroups();
+        }
       case 'profile':
         final profile =
             ref.read(profilesProvider).firstWhere((p) => p.id == value);
         _pendingPingProfile = profile.id;
         ref.read(currentProfileIdProvider.notifier).value = profile.id;
+      case 'reserveProfile':
+        final profile =
+            ref.read(profilesProvider).firstWhere((p) => p.id == value);
+        await _changeRouting(
+            () => ref.read(menuVpnSlotsProvider).save(profileId: profile.id));
+      case 'reserveEnabled':
+        final slots = ref.read(menuVpnSlotsProvider);
+        if (value == true &&
+            ref.read(profilesProvider).getProfile(slots.profileId) == null) {
+          throw StateError('Сначала выберите профиль RESERV');
+        }
+        await _changeRouting(() => slots.save(enabled: value as bool));
       case 'updateProfile':
         await _updateProfile(
             ref.read(profilesProvider).firstWhere((p) => p.id == value));
@@ -430,6 +610,10 @@ extension _NativeMenuController on _MenubarViewState {
             route: SiteRoute.values.byName(value as String));
         await _changeRouting(() =>
             _sites.put(rule, previousDomain: args['previous'] as String?));
+        _queueDependencyScan(rule);
+      case 'scanSite':
+        final rule = _sites.rules.firstWhere((r) => r.domain == value);
+        _queueDependencyScan(rule);
       case 'deleteSite':
         await _changeRouting(() => _sites.remove(value as String));
       case 'saveApp':

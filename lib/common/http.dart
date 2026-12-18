@@ -9,7 +9,7 @@ class FlClashHttpOverrides extends HttpOverrides {
       return "DIRECT";
     }
     final isStart = globalState.appState.runTime != null;
-    commonPrint.log("find $url proxy:$isStart");
+    commonPrint.log("find ${url.scheme}://${url.host} proxy:$isStart");
     if (!isStart) return "DIRECT";
     // When TUN is handling traffic, let the OS network stack send the request
     // so it gets captured by TUN and processed by the core via rules. This
@@ -42,7 +42,6 @@ class FlClashHttpOverrides extends HttpOverrides {
   @override
   HttpClient createHttpClient(SecurityContext? context) {
     final client = super.createHttpClient(context);
-    client.badCertificateCallback = (_, __, ___) => true;
     client.findProxy = handleFindProxy;
     return client;
   }

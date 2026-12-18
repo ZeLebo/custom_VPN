@@ -1,5 +1,7 @@
 import 'app_rules.dart';
 import 'site_rules.dart';
+import 'vpn_slots.dart';
+import 'site_dependencies.dart';
 
 enum ServicePath { zapret, vpn }
 
@@ -20,6 +22,7 @@ class ZapretRoute {
   final List<String> rules;
 
   String get group => 'Zapret $name';
+  String get vpnGroup => '$bestVpn / $name';
 }
 
 const zapretRoutes = [
@@ -90,6 +93,15 @@ ZapretRoute? _serviceFor(String domain) {
   return null;
 }
 
+bool _serviceHost(String host) =>
+    zapretRoutes.any((service) => service.rules.any((rule) {
+          final parts = rule.split(',');
+          return parts.length == 2 &&
+              (parts[0] == 'DOMAIN' && host == parts[1] ||
+                  parts[0] == 'DOMAIN-SUFFIX' &&
+                      (host == parts[1] || host.endsWith('.${parts[1]}')));
+        }));
+
 String zapretGroupForDomain(String domain) =>
     _serviceFor(domain)?.group ?? 'Zapret $domain';
 
@@ -159,11 +171,17 @@ List<dynamic> patchRoutingConfig(
   required bool zapretEnabled,
   required bool automatic,
   required Map<String, ServicePath> manualRoutes,
+  SiteDependencies? dependencies,
 }) {
   final vpnTarget = vpnTargetFor(rawConfig, profileRules);
   final groups = List<dynamic>.from(rawConfig['proxy-groups'] as List? ?? []);
+  rawConfig['proxy-groups'] = groups;
   final generated = <String>{};
-  void addFallback(String name, String url) {
+  String serviceVpnTarget(ZapretRoute service) => routeVpnTarget(
+        'best', rawConfig, vpnTarget,
+        site: service.name, healthUrl: service.testUrl,
+      )!;
+  void addFallback(String name, String url, String target) {
     if (!generated.add(name)) return;
     if (groups.any((group) => group is Map && group['name'] == name)) {
       throw StateError('Имя группы «$name» уже занято в профиле');
@@ -171,7 +189,7 @@ List<dynamic> patchRoutingConfig(
     groups.add({
       'name': name,
       'type': 'fallback',
-      'proxies': ['DIRECT', vpnTarget],
+      'proxies': ['DIRECT', target],
       'url': url,
       'interval': 300,
       'timeout': 3000,
@@ -182,15 +200,17 @@ List<dynamic> patchRoutingConfig(
   final serviceRules = <String>[];
   if ((zapretAvailable || manualRoutes.isNotEmpty) && vpnTarget != null) {
     for (final service in zapretRoutes) {
+      final serviceVpn = serviceVpnTarget(service);
       final String target;
       if (automatic && zapretAvailable && zapretEnabled) {
-        addFallback(service.group, service.testUrl);
+        addFallback(service.group, service.testUrl, serviceVpn);
         target = service.group;
       } else {
-        target =
-            zapretAvailable && zapretEnabled && manualRoutes[service.name] == ServicePath.zapret
+        target = zapretAvailable &&
+                zapretEnabled &&
+                manualRoutes[service.name] == ServicePath.zapret
             ? 'DIRECT'
-            : vpnTarget;
+            : serviceVpn;
       }
       serviceRules.addAll(service.rules.map((rule) => '$rule,$target'));
     }
@@ -198,7 +218,8 @@ List<dynamic> patchRoutingConfig(
   final siteRules = <String>[];
   for (final entry in _siteEntries(sites)) {
     final site = entry.rule;
-    if ((site.route == SiteRoute.vpn || site.route == SiteRoute.zapret) &&
+    if (({SiteRoute.vpn, SiteRoute.reserve, SiteRoute.best, SiteRoute.zapret}
+            .contains(site.route)) &&
         vpnTarget == null) {
       throw StateError('В профиле нет VPN-группы для ${site.domain}');
     }
@@ -210,27 +231,70 @@ List<dynamic> patchRoutingConfig(
       addFallback(
         zapretGroupForDomain(site.domain),
         service?.testUrl ?? 'https://${site.domain}/',
+        service == null ? vpnTarget! : serviceVpnTarget(service),
       );
     }
     final target = switch (site.route) {
       SiteRoute.vpn => vpnTarget!,
+      SiteRoute.reserve || SiteRoute.best => routeVpnTarget(
+          site.route.name, rawConfig, vpnTarget,
+          site: site.domain, healthUrl: dependencies?.healthUrl(site.domain))!,
       SiteRoute.direct => 'DIRECT',
       SiteRoute.block => 'REJECT',
       SiteRoute.zapret => zapretGroupForDomain(site.domain),
     };
     siteRules.add('${entry.payload},$target');
   }
+  final dependencyRules = <String>[];
+  if (dependencies != null) {
+    final conflicts = dependencies.conflictingHosts(sites,
+        reserveEnabled: hasReserveVpn(rawConfig));
+    final claimed = <String>{};
+    for (final site in sites) {
+      if (site.route == SiteRoute.block) continue;
+      final target = switch (site.route) {
+        SiteRoute.direct => 'DIRECT',
+        SiteRoute.zapret => zapretGroupForDomain(site.domain),
+        _ => routeVpnTarget(site.route.name, rawConfig, vpnTarget,
+            site: site.domain, healthUrl: dependencies.healthUrl(site.domain)),
+      };
+      if (target == null || target == 'REJECT') continue;
+      for (final host in dependencies.hosts(site.domain)) {
+        if (!_serviceHost(host) &&
+            !conflicts.contains(host) &&
+            claimed.add(host)) dependencyRules.add('DOMAIN,$host,$target');
+      }
+    }
+  }
   rawConfig['proxy-groups'] = groups;
   return [
     ...siteRules,
     ...serviceRules,
-    ...apps.patchConfig(rawConfig, profileRules),
+    ...apps.patchConfig(rawConfig, profileRules, inferred: dependencyRules),
   ];
 }
 
 /// Data for the root controller. Service expansion is shared with VPN routing.
-Map<String, dynamic> zapretSiteSettings(List<SiteRule> sites) {
+Map<String, dynamic> zapretSiteSettings(List<SiteRule> sites,
+    {SiteDependencies? dependencies, bool reserveEnabled = true}) {
+  final conflicts =
+      dependencies?.conflictingHosts(sites, reserveEnabled: reserveEnabled) ??
+          const <String>{};
+  final inferred = [
+    if (dependencies != null)
+      for (final site in sites)
+        if (site.route != SiteRoute.block &&
+            (site.route != SiteRoute.reserve || reserveEnabled))
+          for (final host in dependencies.hosts(site.domain))
+            if (!_serviceHost(host) &&
+                !conflicts.contains(host) &&
+                !sites.any((rule) =>
+                    host == rule.domain || host.endsWith('.${rule.domain}')))
+              SiteRule(domain: host, route: site.route),
+  ];
   final entries = _siteEntries(sites);
+  String controllerRoute(SiteRoute route) =>
+      {SiteRoute.reserve, SiteRoute.best}.contains(route) ? 'vpn' : route.name;
   return {
     'sites': [
       for (final entry in entries)
@@ -238,11 +302,17 @@ Map<String, dynamic> zapretSiteSettings(List<SiteRule> sites) {
           {
             'host': entry.payload.split(',')[1],
             'exact': entry.payload.startsWith('DOMAIN,'),
-            'route': entry.rule.route.name,
+            'route': controllerRoute(entry.rule.route),
           },
+      for (final site in inferred)
+        {
+          'host': site.domain,
+          'exact': true,
+          'route': controllerRoute(site.route)
+        },
     ],
     'customHosts': [
-      for (final site in sites)
+      for (final site in [...sites, ...inferred])
         if (site.route == SiteRoute.zapret && _serviceFor(site.domain) == null)
           site.domain,
     ],

@@ -2,12 +2,15 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart';
+import 'vpn_slots.dart';
 
 /// Where traffic of an app goes.
 enum AppRoute {
-  vpn('VPN'),
-  direct('Напрямую'),
-  block('Блок');
+  direct('DIRECT'),
+  vpn('VPN (MAIN)'),
+  reserve('VPN (RESERV)'),
+  best('BEST VPN'),
+  block('BLOCK');
 
   const AppRoute(this.label);
 
@@ -96,6 +99,10 @@ class AppRules {
 
   List<AppRule>? _rules;
   bool? _onlyListed;
+  void reload() {
+    _rules = null;
+    _onlyListed = null;
+  }
 
   List<AppRule> get rules {
     if (_rules == null) _load();
@@ -161,22 +168,28 @@ class AppRules {
   ///
   /// Exact rules go first, then wildcards from the longest, so `a-b-c`
   /// direct wins over `a*` through the VPN whatever the list order.
-  List<dynamic> patchConfig(Map<String, dynamic> rawConfig, List<dynamic> rules) {
-    if (!isAvailable) return rules;
+  List<dynamic> patchConfig(Map<String, dynamic> rawConfig, List<dynamic> rules,
+      {List<dynamic> inferred = const []}) {
+    if (!isAvailable) return [...inferred, ...rules];
     final appRules = [
       ...this.rules.where((rule) => !rule.isWildcard),
       ...this.rules.where((rule) => rule.isWildcard).toList()
         ..sort((a, b) => b.app.length.compareTo(a.app.length)),
     ];
-    if (appRules.isEmpty && !onlyListed) return rules;
+    if (appRules.isEmpty && !onlyListed) return [...inferred, ...rules];
     final vpnTarget = vpnTargetFor(rawConfig, rules);
     final patched = [
       for (final rule in appRules)
         // commas would split the rule; no VPN group means nowhere to send it
         if (!rule.app.contains(',') &&
-            (rule.route != AppRoute.vpn || vpnTarget != null))
+            (!{AppRoute.vpn, AppRoute.reserve, AppRoute.best}
+                    .contains(rule.route) ||
+                vpnTarget != null))
           '${rule.payload},${switch (rule.route) {
             AppRoute.vpn => vpnTarget,
+            AppRoute.reserve ||
+            AppRoute.best =>
+              routeVpnTarget(rule.route.name, rawConfig, vpnTarget),
             AppRoute.direct => 'DIRECT',
             AppRoute.block => 'REJECT',
           }}',
@@ -186,6 +199,7 @@ class AppRules {
     }
     return [
       ...patched,
+      ...inferred,
       if (onlyListed) 'MATCH,DIRECT' else ...rules,
     ];
   }

@@ -168,10 +168,10 @@ extension ProfileExtension on Profile {
     return (await file.lastModified()).microsecondsSinceEpoch;
   }
 
-  Future<Profile> update({bool shouldSendHeaders = true}) async {
+  Future<Profile> update({bool shouldSendHeaders = false}) async {
     final headers = <String, dynamic>{};
 
-    if (shouldSendHeaders) {
+    if (shouldSendHeaders && Uri.tryParse(url)?.scheme == 'https') {
       final deviceInfoService = DeviceInfoService();
       final details = await deviceInfoService.getDeviceDetails();
 

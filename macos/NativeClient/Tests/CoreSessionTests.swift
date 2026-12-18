@@ -1,0 +1,280 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import NativeCore
+
+final class CoreSessionTests: XCTestCase {
+    private var scratchDirectory: URL!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        scratchDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreSessionTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratchDirectory, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let scratchDirectory {
+            try? FileManager.default.removeItem(at: scratchDirectory)
+        }
+        scratchDirectory = nil
+        try super.tearDownWithError()
+    }
+
+    private func makeHomeDirectory() throws -> URL {
+        let url = scratchDirectory.appendingPathComponent("home-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    private func writeScript(named name: String, header: String, body: String) throws -> URL {
+        let url = scratchDirectory.appendingPathComponent(name)
+        try Data((header + "\n" + body).utf8).write(to: url)
+        XCTAssertEqual(Darwin.chmod(url.path, mode_t(0o700)), 0)
+        return url
+    }
+
+    private func decodeJSON(_ data: Data) throws -> [String: Any] {
+        try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    func testLaunchPrivateSocketConfigInitClashAndCleanup() async throws {
+        let homeDir = try makeHomeDirectory()
+        let executable = try writeScript(named: "fake-core-contract", header: "#!/usr/bin/env python3", body: """
+        import json, os, socket, stat, sys
+
+        sys.stdout.buffer.write(b"O" * 150000)
+        sys.stdout.buffer.flush()
+        sys.stderr.buffer.write(b"E" * 150000)
+        sys.stderr.buffer.flush()
+
+        sock_path = sys.argv[1]
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(sock_path)
+
+        buf = b""
+        while True:
+            while b"\\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    sys.exit(0)
+                buf += chunk
+            line, buf = buf.split(b"\\n", 1)
+            req = json.loads(line.decode("utf-8"))
+            sock_dir = os.path.dirname(sock_path)
+            reply = {
+                "id": req["id"],
+                "method": req["method"],
+                "code": 0,
+                "data": {
+                    "argv": sys.argv,
+                    "safe_paths": os.environ.get("SAFE_PATHS"),
+                    "socket_dir": sock_dir,
+                    "dir_mode": stat.S_IMODE(os.stat(sock_dir).st_mode),
+                    "pid": os.getpid(),
+                    "has_data_key": "data" in req,
+                    "data_is_null": req.get("data") is None,
+                    "received_data": req.get("data"),
+                },
+            }
+            sock.sendall((json.dumps(reply) + "\\n").encode("utf-8"))
+        """)
+
+        let session = try await CoreSession.launch(executable: executable, homeDirectory: homeDir)
+        let initPayload = #"{"home-dir":"\#(homeDir.path)","version":1}"#
+        let initData = try await session.request("initClash", payload: initPayload)
+        XCTAssertNotEqual(initData.last, 0x0A)
+
+        let initJSON = try decodeJSON(initData)
+        XCTAssertEqual(initJSON["method"] as? String, "initClash")
+        XCTAssertEqual(initJSON["code"] as? Int, 0)
+
+        let info = try XCTUnwrap(initJSON["data"] as? [String: Any])
+        let argv = try XCTUnwrap(info["argv"] as? [String])
+        XCTAssertEqual(argv.count, 2)
+        XCTAssertNil(Int(argv[1]))
+        XCTAssertEqual(info["safe_paths"] as? String, homeDir.path)
+        XCTAssertEqual(info["dir_mode"] as? Int, 0o700)
+        XCTAssertEqual(info["received_data"] as? String, initPayload)
+
+        let socketDir = try XCTUnwrap(info["socket_dir"] as? String)
+        let childPID = pid_t(try XCTUnwrap(info["pid"] as? Int))
+
+        let nilData = try await session.request("getVersion")
+        let nilInfo = try XCTUnwrap(try decodeJSON(nilData)["data"] as? [String: Any])
+        XCTAssertEqual(nilInfo["has_data_key"] as? Bool, true)
+        XCTAssertEqual(nilInfo["data_is_null"] as? Bool, true)
+
+        await session.close()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: socketDir))
+        XCTAssertNotEqual(Darwin.kill(childPID, 0), 0)
+    }
+
+    func testFragmentedResponseWithUnsolicitedMessageAndNonZeroCode() async throws {
+        let homeDir = try makeHomeDirectory()
+        let executable = try writeScript(named: "fake-core-frag", header: "#!/usr/bin/env python3", body: """
+        import json, socket, sys, time
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(sys.argv[1])
+
+        buf = b""
+        while True:
+            while b"\\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    sys.exit(0)
+                buf += chunk
+            line, buf = buf.split(b"\\n", 1)
+            req = json.loads(line.decode("utf-8"))
+            if req["method"] == "fail":
+                reply = {"id": req["id"], "method": "fail", "data": "err", "code": 5}
+                sock.sendall((json.dumps(reply) + "\\n").encode())
+            else:
+                msg = (json.dumps({"id": "", "method": "message", "data": "log"}) + "\\n").encode()
+                reply = (json.dumps({"id": req["id"], "method": req["method"], "data": "ok", "code": 0}) + "\\n").encode()
+                sock.sendall(msg[:12])
+                time.sleep(0.02)
+                sock.sendall(msg[12:] + reply[:14])
+                time.sleep(0.02)
+                sock.sendall(reply[14:])
+        """)
+
+        let session = try await CoreSession.launch(executable: executable, homeDirectory: homeDir)
+        let okData = try await session.request("ping")
+        XCTAssertEqual(try decodeJSON(okData)["data"] as? String, "ok")
+
+        do {
+            _ = try await session.request("fail")
+            XCTFail("Expected rpcFailed for non-zero code")
+        } catch CoreSessionError.rpcFailed(let method, let code, _) {
+            XCTAssertEqual(method, "fail")
+            XCTAssertEqual(code, 5)
+        }
+
+        await session.close()
+    }
+
+    func testTimeoutOversizeAndDisconnectCleanup() async throws {
+        let homeDir = try makeHomeDirectory()
+
+        let marker = scratchDirectory.appendingPathComponent("hang-marker.txt")
+        let hangScript = try writeScript(named: "hang-no-connect", header: "#!/bin/sh", body: """
+        printf '%s\\n%s\\n' "$$" "$1" > "\(marker.path)"
+        exec sleep 30
+        """)
+        do {
+            _ = try await CoreSession.launch(executable: hangScript, homeDirectory: homeDir, connectTimeout: 0.25)
+            XCTFail("Expected connectTimedOut")
+        } catch CoreSessionError.connectTimedOut {}
+
+        if let text = try? String(contentsOf: marker, encoding: .utf8) {
+            let lines = text.split(separator: "\n").map(String.init)
+            if lines.count >= 2 {
+                if let pid = pid_t(lines[0]) { XCTAssertNotEqual(Darwin.kill(pid, 0), 0) }
+                let dir = URL(fileURLWithPath: lines[1]).deletingLastPathComponent().path
+                XCTAssertFalse(FileManager.default.fileExists(atPath: dir))
+            }
+        }
+
+        let slowCore = try writeScript(named: "slow-core", header: "#!/usr/bin/env python3", body: """
+        import json, socket, sys
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(sys.argv[1])
+        _ = sock.recv(4096)
+        event = (json.dumps({"id": "", "method": "message", "data": None, "code": 0}) + "\\n").encode()
+        try:
+            while True:
+                sock.sendall(event * 256)
+        except OSError:
+            pass
+        """)
+        let slowSession = try await CoreSession.launch(
+            executable: slowCore,
+            homeDirectory: homeDir,
+            connectTimeout: 2.0,
+            requestTimeout: 0.15
+        )
+        do {
+            _ = try await slowSession.request("slow")
+            XCTFail("Expected requestTimedOut")
+        } catch CoreSessionError.requestTimedOut {}
+        await slowSession.close()
+
+        let dropCore = try writeScript(named: "drop-core", header: "#!/usr/bin/env python3", body: """
+        import socket, sys
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(sys.argv[1])
+        _ = sock.recv(4096)
+        sock.close()
+        """)
+        let dropSession = try await CoreSession.launch(executable: dropCore, homeDirectory: homeDir)
+        do {
+            _ = try await dropSession.request("drop")
+            XCTFail("Expected disconnected")
+        } catch CoreSessionError.disconnected {}
+        await dropSession.close()
+
+        let bigCore = try writeScript(named: "big-core", header: "#!/usr/bin/env python3", body: """
+        import json, socket, sys
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(sys.argv[1])
+        req = json.loads(sock.recv(4096).decode().splitlines()[0])
+        sock.sendall((json.dumps({"id": req["id"], "method": req["method"], "data": "X" * 512, "code": 0}) + "\\n").encode())
+        """)
+        let bigSession = try await CoreSession.launch(
+            executable: bigCore,
+            homeDirectory: homeDir,
+            connectTimeout: 2.0,
+            requestTimeout: 2.0,
+            maxFrameBytes: 256
+        )
+        do {
+            _ = try await bigSession.request("big")
+            XCTFail("Expected frameTooLarge")
+        } catch CoreSessionError.frameTooLarge {}
+        await bigSession.close()
+    }
+
+    func testUnsafeExecutableRejected() async throws {
+        let homeDir = try makeHomeDirectory()
+
+        let missing = scratchDirectory.appendingPathComponent("missing")
+        do {
+            _ = try await CoreSession.launch(executable: missing, homeDirectory: homeDir)
+            XCTFail("Expected invalidExecutable for missing file")
+        } catch CoreSessionError.invalidExecutable {}
+
+        do {
+            _ = try await CoreSession.launch(executable: homeDir, homeDirectory: homeDir)
+            XCTFail("Expected invalidExecutable for directory")
+        } catch CoreSessionError.invalidExecutable {}
+
+        let nonExec = scratchDirectory.appendingPathComponent("non-exec")
+        try Data("x".utf8).write(to: nonExec)
+        XCTAssertEqual(Darwin.chmod(nonExec.path, mode_t(0o600)), 0)
+        do {
+            _ = try await CoreSession.launch(executable: nonExec, homeDirectory: homeDir)
+            XCTFail("Expected invalidExecutable for non-executable")
+        } catch CoreSessionError.invalidExecutable {}
+
+        let realExec = try writeScript(named: "real-exec", header: "#!/bin/sh", body: "exit 0")
+        let link = scratchDirectory.appendingPathComponent("link-exec")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: realExec)
+        do {
+            _ = try await CoreSession.launch(executable: link, homeDirectory: homeDir)
+            XCTFail("Expected invalidExecutable for symlink")
+        } catch CoreSessionError.invalidExecutable {}
+
+        let setuid = try writeScript(named: "setuid-exec", header: "#!/bin/sh", body: "exit 0")
+        if Darwin.chmod(setuid.path, mode_t(0o4700)) == 0 {
+            var st = stat()
+            if Darwin.lstat(setuid.path, &st) == 0 && (st.st_mode & mode_t(S_ISUID)) != 0 {
+                do {
+                    _ = try await CoreSession.launch(executable: setuid, homeDirectory: homeDir)
+                    XCTFail("Expected invalidExecutable for setuid")
+                } catch CoreSessionError.invalidExecutable {}
+            }
+        }
+    }
+}

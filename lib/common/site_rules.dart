@@ -4,10 +4,12 @@ import 'dart:io';
 import 'package:path/path.dart';
 
 enum SiteRoute {
-  vpn('VPN'),
-  direct('Напрямую'),
+  direct('DIRECT'),
+  vpn('VPN (MAIN)'),
+  reserve('VPN (RESERV)'),
+  best('BEST VPN'),
   zapret('Zapret → VPN'),
-  block('Блок');
+  block('BLOCK');
 
   const SiteRoute(this.label);
 
@@ -65,6 +67,7 @@ class SiteRules {
 
   final File file;
   List<SiteRule>? _rules;
+  void reload() => _rules = null;
 
   List<SiteRule> get rules {
     if (_rules == null) {

@@ -117,7 +117,7 @@ fi
 # Only packets leaving the physical interface: traffic routed into another VPN's tun stays untouched,
 # while that VPN's DIRECT connections (made by its root core) still get processed.
 printf '%s\n' \
-  "table <zapret_skip> persist file \"$VPN_SERVERS\"" \
+  "table <zapret_skip> persist file \"$VPN_SERVERS\" file \"$RUNTIME_LISTS/ipset-exclude.txt\" file \"$RUNTIME_LISTS/ipset-exclude-user.txt\"" \
   "pass out quick on $PHYSICAL_IFACE inet from any to <zapret_skip> no state" \
   "pass out quick on $PHYSICAL_IFACE route-to (utun50 10.77.0.2) inet proto tcp from any to any port {80,443,2053,2083,2087,2096,8443} no state" \
   "pass out quick on $PHYSICAL_IFACE route-to (utun50 10.77.0.2) inet proto udp from any to any port {443,19294:19344,50000:50100} no state" \
@@ -128,5 +128,7 @@ while kill -0 "$ENGINE_PID" 2>/dev/null; do
     CURRENT_IFACE=$(/sbin/route -n get default 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}')
     CURRENT_GATEWAY=$(/sbin/route -n get default 2>/dev/null | /usr/bin/awk '/gateway:/{print $2; exit}')
     if [ "$CURRENT_IFACE" != "$PHYSICAL_IFACE" ] || [ "$CURRENT_GATEWAY" != "$GATEWAY" ]; then exit 1; fi
+    CURRENT_GATEWAY_MAC=$(/usr/sbin/arp -n "$GATEWAY" 2>/dev/null | /usr/bin/awk '/ at /{print $4; exit}')
+    if [ -n "$CURRENT_GATEWAY_MAC" ] && [ "$CURRENT_GATEWAY_MAC" != "$GATEWAY_MAC" ]; then exit 1; fi
 done
 exit 1

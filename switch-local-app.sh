@@ -3,8 +3,9 @@
 # The previous bundle remains beside the installation in a hidden backup folder.
 set -eu
 
-SOURCE_APP=${1:?Usage: switch-local-app.sh /path/to/CustomVPN.app}
-TARGET_APP=/Applications/Tools/Network/CustomVPN.app
+SOURCE_APP=${1:?Usage: switch-local-app.sh /path/to/CustomVPN.app [installed-app-path]}
+TARGET_APP=${2:-/Applications/CustomVPN.app}
+TARGET_DIR=$(dirname "$TARGET_APP")
 APP_ID=io.github.zelebo.customvpn
 WORK_DIR=
 QUIT_REQUESTED=0
@@ -57,7 +58,7 @@ trap 'exit 130' INT TERM
 [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$TARGET_APP/Contents/Info.plist")" = "$APP_ID" ]
 /usr/bin/codesign --verify --deep --strict "$SOURCE_APP"
 network_works
-WORK_DIR=$(mktemp -d '/Applications/Tools/Network/.customvpn-switch.XXXXXX')
+WORK_DIR=$(mktemp -d "$TARGET_DIR/.customvpn-switch.XXXXXX")
 mkdir "$WORK_DIR/incoming" "$WORK_DIR/previous"
 /usr/bin/ditto "$SOURCE_APP" "$WORK_DIR/incoming/CustomVPN.app"
 /usr/bin/codesign --verify --deep --strict "$WORK_DIR/incoming/CustomVPN.app"

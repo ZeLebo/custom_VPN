@@ -11,7 +11,6 @@ import 'package:flclashx/state.dart';
 import 'package:flutter/cupertino.dart';
 
 class Request {
-
   Request() {
     _dio = Dio(
       BaseOptions(
@@ -52,41 +51,22 @@ class Request {
     Map<String, dynamic>? headers,
   }) async {
     final url = rawUrl.normalizeUrlCredentials;
-    final requestHeaders = headers ?? {};
+    final requestHeaders = Map<String, dynamic>.from(headers ?? {});
     requestHeaders['User-Agent'] = globalState.ua;
 
     final dio = _dio;
 
-    final firstResponse = await dio.get<Uint8List>(
+    return dio.get<Uint8List>(
       url,
       options: Options(
         responseType: ResponseType.bytes,
         headers: requestHeaders,
-        followRedirects: false,
-        validateStatus: (status) => status != null && status < 400,
+        followRedirects: true,
+        maxRedirects: 5,
+        validateStatus: (status) =>
+            status != null && status >= 200 && status < 300,
       ),
     );
-
-    if (firstResponse.isRedirect == true) {
-      final newUrl = firstResponse.headers.value('location');
-      if (newUrl == null) {
-        throw Exception('Redirect detected, but no location header was found.');
-      }
-
-      print('↪️ Redirecting to: $newUrl');
-      final finalResponse = await dio.get<Uint8List>(
-        newUrl,
-        options: Options(
-          responseType: ResponseType.bytes,
-          headers: requestHeaders,
-          followRedirects: true,
-          maxRedirects: 5,
-          validateStatus: (status) => status != null && status < 500,
-        ),
-      );
-      return finalResponse;
-    }
-    return firstResponse;
   }
 
   Future<Response> getTextResponseForUrl(String url) async {
@@ -129,7 +109,8 @@ class Request {
     return data;
   }
 
-  Future<Map<String, dynamic>?> checkForCoreUpdate(String currentCoreVersion) async {
+  Future<Map<String, dynamic>?> checkForCoreUpdate(
+      String currentCoreVersion) async {
     final response = await _dio.get(
       "https://api.github.com/repos/$repository/releases",
       options: Options(responseType: ResponseType.json),
@@ -141,7 +122,8 @@ class Request {
     for (final release in releases) {
       final tag = release['tag_name'] as String? ?? '';
       if (!tag.startsWith('core-')) continue;
-      final remote = tag.replaceFirst('core-', '').replaceAll(RegExp(r'^v'), '');
+      final remote =
+          tag.replaceFirst('core-', '').replaceAll(RegExp(r'^v'), '');
       // Strictly newer only: a locally built core can be ahead of the newest
       // core-* release, and offering it back would be a silent downgrade.
       if (utils.compareVersions(remote, current) <= 0) return null;
@@ -281,7 +263,8 @@ class Request {
   /// per-machine installs (Program Files) where the unelevated app can't
   /// overwrite the binary itself. The helper stops the core, moves the file and
   /// refreshes the allow-list hash. Returns true only if it reports success.
-  Future<bool> replaceCoreByHelper(String pendingPath, String targetPath) async {
+  Future<bool> replaceCoreByHelper(
+      String pendingPath, String targetPath) async {
     try {
       final response = await _dio
           .post(
@@ -327,12 +310,14 @@ class Request {
     try {
       final addr = globalState.effectiveExternalController.value;
       if (addr.isEmpty) return null;
-      final response = await _dio.get<Map<String, dynamic>>(
-        "http://$addr/version",
-        options: Options(
-          responseType: ResponseType.json,
-        ),
-      ).timeout(const Duration(seconds: 2));
+      final response = await _dio
+          .get<Map<String, dynamic>>(
+            "http://$addr/version",
+            options: Options(
+              responseType: ResponseType.json,
+            ),
+          )
+          .timeout(const Duration(seconds: 2));
 
       if (response.statusCode != HttpStatus.ok) return null;
       return response.data;

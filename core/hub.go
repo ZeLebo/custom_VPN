@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter"
-	"github.com/metacubex/mihomo/adapter/provider"
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/common/observable"
 	"github.com/metacubex/mihomo/common/utils"
@@ -33,17 +32,17 @@ import (
 )
 
 var (
-	isInit              atomic.Bool
-	externalProviders   = map[string]cp.Provider{}
-	logSubscriber       observable.Subscription[log.Event]
-	healthCheckStopCh   chan struct{}
-	healthCheckChMu     sync.Mutex
-	healthCheckMu       sync.Mutex
-	healthCheckSeen     = map[string]string{}
-	requestStopCh       chan struct{}
-	requestChMu         sync.Mutex
-	requestMu           sync.Mutex
-	requestSeen         = map[string]bool{}
+	isInit            atomic.Bool
+	externalProviders = map[string]cp.Provider{}
+	logSubscriber     observable.Subscription[log.Event]
+	healthCheckStopCh chan struct{}
+	healthCheckChMu   sync.Mutex
+	healthCheckMu     sync.Mutex
+	healthCheckSeen   = map[string]string{}
+	requestStopCh     chan struct{}
+	requestChMu       sync.Mutex
+	requestMu         sync.Mutex
+	requestSeen       = map[string]bool{}
 	// uiActive reflects whether the Flutter UI is in the foreground. When false
 	// (app backgrounded) the request forwarder is paused and the health-check
 	// forwarder slows to backgroundHealthCheckInterval, so the core stops pinging
@@ -314,13 +313,22 @@ func forwardHealthCheckDelays() {
 // HealthCheck blocks until every URL test finishes, so each provider gets
 // its own goroutine to avoid serialising them.
 func runInitialProviderHealthChecks() {
+	var best sync.WaitGroup
 	for _, p := range tunnel.Providers() {
-		pp, ok := p.(*provider.ProxySetProvider)
-		if !ok {
-			continue
+		if p.VehicleType() == cp.Compatible {
+			group := tunnel.Proxies()[p.Name()]
+			if group == nil || (group.Type() != constant.URLTest && group.Type() != constant.Fallback && group.Type() != constant.LoadBalance) {
+				continue
+			}
 		}
-		go pp.HealthCheck()
+		if strings.HasPrefix(p.Name(), "BEST VPN") {
+			best.Add(1)
+			go func(p cp.ProxyProvider) { defer best.Done(); p.HealthCheck() }(p)
+		} else {
+			go p.HealthCheck()
+		}
 	}
+	best.Wait()
 }
 
 // touchProviders marks all proxy providers as recently used so that their

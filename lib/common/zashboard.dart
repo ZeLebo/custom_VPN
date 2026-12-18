@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'archive.dart';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
@@ -43,6 +44,7 @@ Future<bool> ensureZashboardUi() async {
     // index.html sits and strip that prefix so files land at the dir root.
     var prefix = '';
     for (final f in archive) {
+      if (f.isSymbolicLink) throw const FormatException('Символическая ссылка в архиве');
       if (f.isFile && p.basename(f.name) == 'index.html') {
         final d = p.dirname(f.name.replaceAll('\\', '/'));
         prefix = d == '.' ? '' : '$d/';
@@ -51,13 +53,14 @@ Future<bool> ensureZashboardUi() async {
     }
     for (final f in archive) {
       if (!f.isFile) continue;
+      if (f.isSymbolicLink) throw const FormatException('Символическая ссылка в архиве');
       var name = f.name.replaceAll('\\', '/');
       if (prefix.isNotEmpty) {
         if (!name.startsWith(prefix)) continue;
         name = name.substring(prefix.length);
       }
       if (name.isEmpty) continue;
-      final out = File(p.join(dir, name));
+      final out = File(safeArchivePath(dir, name));
       await out.parent.create(recursive: true);
       await out.writeAsBytes(f.content as List<int>);
     }

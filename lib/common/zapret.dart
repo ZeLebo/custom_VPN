@@ -5,6 +5,9 @@ import 'dart:io';
 import 'package:flclashx/clash/core.dart';
 import 'package:flclashx/common/routing.dart';
 import 'package:flclashx/common/site_rules.dart';
+import 'package:flclashx/common/site_dependencies.dart';
+import 'package:flclashx/common/path.dart';
+import 'package:flclashx/common/vpn_slots.dart';
 import 'package:flclashx/common/zapret_control.dart';
 import 'package:path/path.dart';
 
@@ -84,12 +87,13 @@ class Zapret {
       _writeState('flclashx-routing', value ? 'on' : 'off');
 
   Map<String, ServicePath> get manualRoutes => {
-    for (final service in zapretRoutes)
-      service.name: switch (_readState('route-${service.name.toLowerCase()}')) {
-        '' => ServicePath.zapret,
-        final value => ServicePath.values.byName(value),
-      },
-  };
+        for (final service in zapretRoutes)
+          service.name: switch (
+              _readState('route-${service.name.toLowerCase()}')) {
+            '' => ServicePath.zapret,
+            final value => ServicePath.values.byName(value),
+          },
+      };
 
   void setManualRoute(String service, ServicePath path) {
     if (!zapretRoutes.any((route) => route.name == service)) {
@@ -166,41 +170,79 @@ class Zapret {
 
   /// Proxy servers of the running config (see [syncVpnServers]).
   Set<String> _proxyServers = {};
+  int _vpnServersEpoch = 0;
+  DateTime? _vpnServersResolvedAt;
 
   /// Writes the VPN servers' IPv4 addresses for run.sh, which lets traffic to
   /// them bypass zapret: with IPSet any/loaded zapret would otherwise desync
   /// the VPN tunnel itself. Picked up on the next zapret (re)start.
   Future<void> writeVpnServers() async {
+    final epoch = ++_vpnServersEpoch;
     final addresses = <String>{};
-    for (final server in _proxyServers) {
+    final cached = <String, List<String>>{};
+    try {
+      final previous = jsonDecode(_readState('vpn-server-cache.json')) as Map;
+      for (final entry in previous.entries) {
+        cached['${entry.key}'] = List<String>.from(entry.value as List);
+      }
+    } catch (_) {}
+    final updated = <String, List<String>>{};
+    var incomplete = false;
+    final servers = _proxyServers.toList();
+    Future<void> resolveServer(String server) async {
       final ip = InternetAddress.tryParse(server);
       if (ip != null) {
         if (ip.type == InternetAddressType.IPv4) addresses.add(server);
       } else {
-        addresses.addAll(await _resolveIPv4(server));
+        final resolved = await _resolveIPv4(server);
+        final valid = resolved
+            .where((address) =>
+                InternetAddress.tryParse(address)?.type ==
+                InternetAddressType.IPv4)
+            .toList();
+        if (valid.isEmpty && (cached[server]?.isEmpty ?? true))
+          incomplete = true;
+        updated[server] = valid.isNotEmpty ? valid : cached[server] ?? [];
+        addresses.addAll(updated[server]!);
       }
     }
+
+    for (var offset = 0; offset < servers.length; offset += 4) {
+      await Future.wait(servers.skip(offset).take(4).map(resolveServer));
+    }
+    if (epoch != _vpnServersEpoch) return;
+    // Keep old tunnel endpoints through failed applies and surviving connections.
+    addresses.addAll(_readState('vpn-servers.txt')
+        .split(RegExp(r'\s+'))
+        .where((value) =>
+            InternetAddress.tryParse(value)?.type == InternetAddressType.IPv4)
+        .take(512));
+    _writeState('vpn-server-cache.json', jsonEncode(updated));
     _writeState('vpn-servers.txt', (addresses.toList()..sort()).join('\n'));
+    _vpnServersResolvedAt = incomplete ? null : DateTime.now();
   }
 
   /// DoH lookup: the system resolver may answer with the VPN's fake IPs.
   Future<List<String>> _resolveIPv4(String host) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
     try {
-      final request = await client.getUrl(
-        Uri.https('1.1.1.1', '/dns-query', {'name': host, 'type': 'A'}),
-      );
-      request.headers.set('accept', 'application/dns-json');
-      final response = await request.close();
-      final body = jsonDecode(await response.transform(utf8.decoder).join());
-      return [
-        for (final answer in (body['Answer'] as List? ?? const []))
-          if (answer is Map && answer['type'] == 1) answer['data'].toString(),
-      ];
+      return await (() async {
+        final request = await client.getUrl(
+            Uri.https('1.1.1.1', '/dns-query', {'name': host, 'type': 'A'}));
+        request.headers.set('accept', 'application/dns-json');
+        final response = await request.close();
+        if (response.statusCode != 200) return <String>[];
+        final body = jsonDecode(await response.transform(utf8.decoder).join());
+        return <String>[
+          for (final answer in (body['Answer'] as List? ?? const []))
+            if (answer is Map && answer['type'] == 1) answer['data'].toString(),
+        ];
+      })()
+          .timeout(const Duration(seconds: 5));
     } catch (_) {
       return [];
     } finally {
-      client.close();
+      client.close(force: true);
     }
   }
 
@@ -271,7 +313,8 @@ class Zapret {
       'enabled': enabled,
       'strategy': strategy,
       'ipset': ipsetMode,
-      ...zapretSiteSettings(siteRules.rules),
+      ...zapretSiteSettings(siteRules.rules,
+          dependencies: siteDependencies, reserveEnabled: vpnSlots.enabled),
       'vpnServers': servers.existsSync()
           ? servers.readAsLinesSync().where((line) => line.isNotEmpty).toList()
           : <String>[],
@@ -292,7 +335,11 @@ class Zapret {
   Future<String?> _applyControl({required bool enabled}) async {
     try {
       initUserData();
-      if (enabled) await writeVpnServers();
+      if (enabled &&
+          (_vpnServersResolvedAt == null ||
+              _vpnServersResolvedAt!.isBefore(
+                  DateTime.now().subtract(const Duration(seconds: 30)))))
+        await writeVpnServers();
       final error = await _ensureControlInstalled();
       if (error != null) return error;
       final previous = _control.status?['settings'];
@@ -434,11 +481,12 @@ class Zapret {
 
   /// Tests both transports against each service's own URL, without selecting it.
   Future<Map<String, Map<ServicePath, int?>>> checkPaths(
-    String? vpnTarget,
+    Map<String, String?> vpnTargets,
   ) async {
     final result = <String, Map<ServicePath, int?>>{};
     await Future.wait(
       zapretRoutes.map((service) async {
+        final vpnTarget = vpnTargets[service.name];
         final paths = <ServicePath, int?>{};
         await Future.wait(
           ServicePath.values.map((path) async {
@@ -474,16 +522,31 @@ class Zapret {
   }
 
   /// Records tunnel endpoints for the daemon's packet-filter exclusions.
-  void syncVpnServers(Map<String, dynamic> rawConfig) {
+  Future<void> syncVpnServers(Map<String, dynamic> rawConfig) async {
     if (!isAvailable) return;
-    final proxies = rawConfig['proxies'];
-    _proxyServers = {
-      if (proxies is List)
-        for (final proxy in proxies)
-          if (proxy is Map && proxy['server'] != null)
-            proxy['server'].toString(),
+    final proxies = <dynamic>[...rawConfig['proxies'] as List? ?? []];
+    for (final item in (rawConfig['proxy-providers'] as Map? ?? {}).values) {
+      if (item is! Map) continue;
+      if (item['payload'] is List) proxies.addAll(item['payload'] as List);
+      final path = item['path'];
+      if (path is! String) continue;
+      final file =
+          File(isAbsolute(path) ? path : join(await appPath.homeDirPath, path));
+      if (!await file.exists()) continue;
+      final cached = await clashCore.getConfigFile(file.path);
+      proxies.addAll(cached['proxies'] as List? ?? []);
+    }
+    final next = <String>{
+      for (final proxy in proxies)
+        if (proxy is Map && proxy['server'] != null) proxy['server'].toString(),
     };
-    unawaited(writeVpnServers());
+    if (next.length == _proxyServers.length &&
+        next.containsAll(_proxyServers) &&
+        _vpnServersResolvedAt?.isAfter(
+                DateTime.now().subtract(const Duration(minutes: 5))) ==
+            true) return;
+    _proxyServers = next;
+    await writeVpnServers();
   }
 
   /// Runs [script] as root from a temporary copy of the bundled payload with

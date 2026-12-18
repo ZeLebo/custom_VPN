@@ -293,6 +293,8 @@ class Build {
       final execLines = [
         "go",
         "build",
+        "-trimpath",
+        "-buildvcs=false",
         "-ldflags=-w -s -X github.com/metacubex/mihomo/constant.Version=$coreVersion",
         "-tags=${tagsFor(target)}",
         if (isLib) "-buildmode=c-shared",

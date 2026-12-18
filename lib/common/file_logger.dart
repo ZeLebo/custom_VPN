@@ -28,7 +28,7 @@ class FileLogger {
   /// Check if Flutter bindings are initialized
   bool _checkBindingInitialized() {
     if (_isBindingInitialized) return true;
-    
+
     try {
       // Try to access WidgetsBinding - this will throw if not initialized
       WidgetsBinding.instance;
@@ -126,7 +126,9 @@ class FileLogger {
   }
 
   Future<void> _ensureSink() async {
-    if (_currentSink == null || _currentLogFilePath == null) {
+    if (_currentSink == null ||
+        _currentLogFilePath == null ||
+        _currentDate != _getTodayDate()) {
       final logFile = await _getCurrentLogFile();
       _currentSink = logFile.openWrite(mode: FileMode.append);
     } else {

@@ -61,16 +61,17 @@ class _ZapretFixture implements Zapret {
     'Discord': ServicePath.vpn,
   };
   int pathChecks = 0;
-  String? lastTarget;
+  Map<String, String?>? lastTargets;
   Completer<Map<String, Map<ServicePath, int?>>>? pending;
   Map<String, Map<ServicePath, int?>> measurements = {
     'YouTube': {ServicePath.zapret: 118, ServicePath.vpn: 165},
     'Discord': {ServicePath.zapret: null, ServicePath.vpn: 153},
   };
   @override
-  Future<Map<String, Map<ServicePath, int?>>> checkPaths(String? target) async {
+  Future<Map<String, Map<ServicePath, int?>>> checkPaths(
+      Map<String, String?> targets) async {
     pathChecks++;
-    lastTarget = target;
+    lastTargets = targets;
     if (pending != null) return pending!.future;
     return measurements;
   }
@@ -84,6 +85,7 @@ void main() {
   late SiteRules sites;
   late AppRules apps;
   late _ZapretFixture daemon;
+  late VpnSlots slots;
   int nodeTests = 0;
   int groupRefreshes = 0;
   List<Group>? refreshedGroups;
@@ -93,6 +95,7 @@ void main() {
     temp = Directory.systemTemp.createTempSync('customvpn-menu-test-');
     sites = SiteRules(File('${temp.path}/sites.json'));
     apps = AppRules.fromFile(File('${temp.path}/apps.json'));
+    slots = VpnSlots(File('${temp.path}/slots.json'));
     daemon = _ZapretFixture();
     nodeTests = 0;
     groupRefreshes = 0;
@@ -206,6 +209,9 @@ void main() {
           menuZapretProvider.overrideWithValue(daemon),
           menuSitesProvider.overrideWithValue(sites),
           menuAppsProvider.overrideWithValue(apps),
+          menuVpnSlotsProvider.overrideWithValue(slots),
+          menuDependenciesProvider.overrideWithValue(
+              SiteDependencies(File('${temp.path}/dependencies.json'))),
           menuNodeTesterProvider.overrideWithValue((_, __) async {
             nodeTests++;
           }),
@@ -279,7 +285,7 @@ void main() {
       await tester.tap(find.byTooltip('Проверить пинг напрямую и через VPN'));
       await tester.pumpAndSettle();
       expect(daemon.pathChecks, 1);
-      expect(daemon.lastTarget, 'Remnawave');
+      expect(daemon.lastTargets?['YouTube'], 'Remnawave');
       expect(daemon.manualRoutes,
           {'YouTube': ServicePath.zapret, 'Discord': ServicePath.vpn});
       expect(find.text('118 мс'), findsOneWidget);
@@ -450,7 +456,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('Проверить пинг напрямую и через VPN'));
     await tester.pumpAndSettle();
-    expect(daemon.lastTarget, '🇳🇴 Норвегия');
+    expect(daemon.lastTargets?['YouTube'], '🇳🇴 Норвегия');
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -515,6 +521,209 @@ void main() {
         codec.decodeEnvelope((await response.future)!) as Map);
   }
 
+  for (final width in [375.0, 320.0]) {
+    testWidgets('service BEST VPN labels and probes at ${width.toInt()}px',
+        (tester) async {
+      globalState.lastRuntimeConfig!['proxy-groups'] = [
+        ...globalState.lastRuntimeConfig!['proxy-groups'] as List,
+        for (final service in zapretRoutes)
+          {
+            'name': service.vpnGroup,
+            'type': 'url-test',
+            'proxies': [mainVpn, reserveVpn],
+          },
+      ];
+      await mount(tester, width);
+      await tester.tap(find.byKey(const ValueKey('menu-nav-routing')));
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(OutlinedButton, bestVpn), findsNWidgets(2));
+      await tester.tap(find.byTooltip('Проверить пинг напрямую и через VPN'));
+      await tester.pumpAndSettle();
+      expect(daemon.lastTargets, {
+        'YouTube': '$bestVpn / YouTube',
+        'Discord': '$bestVpn / Discord',
+      });
+      expect(tester.takeException(), isNull);
+      await capture(tester, 'service-best-${width.toInt()}');
+      final container = ProviderScope.containerOf(
+          tester.element(find.byType(MenubarView)));
+      container.read(initProvider.notifier).value = true;
+      var state = await nativeCall('state');
+      for (final service in state['routes']) {
+        expect(service['paths'][1]['name'], bestVpn);
+      }
+      if (width == 375) {
+        final fixture = File('build/menubar-preview/native-service-best-fixture.json');
+        fixture.parent.createSync(recursive: true);
+        fixture.writeAsStringSync(jsonEncode(state));
+      }
+
+      container.read(groupsProvider.notifier).value = [
+        ...container.read(groupsProvider),
+        const Group(name: 'GLOBAL', type: GroupType.Selector, all: []),
+      ];
+      container.read(patchClashConfigProvider.notifier)
+          .updateState((s) => s.copyWith(mode: Mode.global));
+      await tester.pumpAndSettle();
+      state = await nativeCall('state');
+      for (final service in state['routes']) {
+        expect(service['paths'][1]['name'], 'VPN');
+      }
+      await tester.tap(find.byTooltip('Проверить пинг напрямую и через VPN'));
+      await tester.pumpAndSettle();
+      expect(daemon.lastTargets, {'YouTube': 'GLOBAL', 'Discord': 'GLOBAL'});
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('native VPN shows one server list in Rules and GLOBAL',
+      (tester) async {
+    await mount(tester, 375);
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(MenubarView)),
+    );
+    container.read(initProvider.notifier).value = true;
+    const norway = Proxy(name: 'Норвегия', type: 'VLESS');
+    const finland = Proxy(name: 'Финляндия', type: 'VLESS');
+    const auto = Proxy(name: 'Автовыбор', type: 'URLTest');
+    const remnawave = Proxy(name: 'Remnawave', type: 'Selector');
+    const autoGroup = Group(
+      name: 'Автовыбор',
+      type: GroupType.URLTest,
+      now: 'Финляндия',
+      all: [norway, finland],
+    );
+    const manualGroup = Group(
+      name: 'Remnawave',
+      type: GroupType.Selector,
+      now: 'Норвегия',
+      all: [auto, norway, finland],
+    );
+    const globalGroup = Group(
+      name: 'GLOBAL',
+      type: GroupType.Selector,
+      now: 'Remnawave',
+      all: [auto, remnawave, norway],
+    );
+    container.read(groupsProvider.notifier).value = [
+      globalGroup,
+      autoGroup,
+      manualGroup,
+    ];
+    final mode = container.read(patchClashConfigProvider.notifier);
+    mode.updateState((state) => state.copyWith(mode: Mode.rule));
+    await nativeCall('attach');
+
+    Future<List<dynamic>> rows() async {
+      final groups = (await nativeCall('state'))['groups'] as List;
+      return groups.single['servers'] as List;
+    }
+
+    for (final value in [Mode.rule, Mode.global]) {
+      mode.updateState((state) => state.copyWith(mode: value));
+      final servers = await rows();
+      expect(servers.map((row) => row['name']), [
+        'Автовыбор',
+        'Норвегия',
+        'Финляндия',
+      ]);
+      expect(servers.first['activeServer'], 'Финляндия');
+      expect(servers.first['selectable'], isTrue);
+      expect(
+          servers.where((row) => row['selected']).single['name'], 'Норвегия');
+    }
+
+    container.read(groupsProvider.notifier).value = [
+      globalGroup.copyWith(now: 'Автовыбор'),
+      autoGroup,
+      manualGroup,
+    ];
+    final servers = await rows();
+    expect(servers.where((row) => row['selected']).single['name'], 'Автовыбор');
+    expect(servers.first['activeServer'], 'Финляндия');
+    final fixture = File('build/native-vpn-global-fixture.json');
+    fixture.parent.createSync(recursive: true);
+    fixture.writeAsStringSync(jsonEncode(await nativeCall('state')));
+
+    globalState.lastRuntimeConfig!['rule'] = ['MATCH,Автовыбор'];
+    mode.updateState((state) => state.copyWith(mode: Mode.rule));
+    final automatic = (await rows()).single;
+    expect(automatic['activeServer'], 'Финляндия');
+    expect(automatic['selected'], isTrue);
+    expect(automatic['selectable'], isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('reserve routing options follow the toggle and keep saved intent',
+      (tester) async {
+    await mount(tester, 375);
+    final container =
+        ProviderScope.containerOf(tester.element(find.byType(MenubarView)));
+    container.read(initProvider.notifier).value = true;
+    var state = await nativeCall('attach');
+    expect((state['appRouteOptions'] as List).map((o) => o['id']),
+        isNot(contains('reserve')));
+    slots.save(profileId: 'fixture', enabled: true);
+    final groups = container.read(groupsProvider);
+    final root = groups.getGroup('Remnawave')!;
+    container.read(groupsProvider.notifier).value = [
+      ...groups,
+      root.copyWith(
+          name: reserveName(root.name),
+          now: reserveName(root.now ?? ''),
+          all: [
+            for (final node in root.all)
+              node.copyWith(name: reserveName(node.name))
+          ]),
+      Group(
+          name: reserveVpn,
+          type: GroupType.Selector,
+          now: reserveName(root.name),
+          all: [Proxy(name: reserveName(root.name), type: 'Selector')]),
+    ];
+    state = await nativeCall('state');
+    expect((state['siteRouteOptions'] as List).map((o) => o['id']),
+        containsAll(['direct', 'vpn', 'reserve', 'best', 'block']));
+    expect((state['vpnSlots'] as List), hasLength(2));
+    expect(state['vpnSlots'][1]['profileId'], 'fixture');
+    sites.put(SiteRule(domain: 'video.example.org', route: SiteRoute.reserve));
+    final fixture = File('build/native-vpn-reserve-fixture.json');
+    fixture.writeAsStringSync(jsonEncode(await nativeCall('state')));
+    container.read(groupsProvider.notifier).value = [
+      for (final group in container.read(groupsProvider))
+        if (group.name != 'GLOBAL') group,
+      Group(name: 'GLOBAL', type: GroupType.Selector, now: root.name, all: [
+        Proxy(name: root.name, type: 'Selector'),
+        Proxy(name: reserveName(root.name), type: 'Selector'),
+        Proxy(name: reserveName(root.all.first.name), type: 'VLESS'),
+        const Proxy(name: '$bestVpn / video.example.org', type: 'URLTest'),
+      ]),
+    ];
+    container
+        .read(patchClashConfigProvider.notifier)
+        .updateState((state) => state.copyWith(mode: Mode.global));
+    state = await nativeCall('state');
+    final mainServers = state['vpnSlots'][0]['groups'][0]['servers'] as List;
+    expect(mainServers, isNotEmpty);
+    expect(
+        mainServers.any((row) =>
+            (row['name'] as String).startsWith(reservePrefix) ||
+            (row['name'] as String).startsWith('$bestVpn / ')),
+        isFalse);
+    final reserveServers = state['vpnSlots'][1]['groups'][0]['servers'] as List;
+    expect(reserveServers, isNotEmpty);
+    slots.save(enabled: false);
+    state = await nativeCall('state');
+    expect((state['siteRouteOptions'] as List).map((o) => o['id']),
+        isNot(contains('best')));
+    expect((state['appRouteOptions'] as List).map((o) => o['id']),
+        isNot(contains('reserve')));
+    expect(sites.rules.last.route, SiteRoute.reserve);
+    expect(slots.profileId, 'fixture');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('native menu uses real state, actions and legacy presentation',
       (tester) async {
     final published = <MethodCall>[];
@@ -527,6 +736,7 @@ void main() {
         .instance.defaultBinaryMessenger
         .setMockMethodCallHandler(NativeMenuChannel.channel, null));
     await mount(tester, 375);
+    expect(published.where((call) => call.method == 'ready'), hasLength(1));
     final element = tester.element(find.byType(MenubarView));
     final container = ProviderScope.containerOf(element);
     container.read(initProvider.notifier).value = true;

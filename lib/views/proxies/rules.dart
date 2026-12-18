@@ -40,8 +40,9 @@ class RuntimeRulesViewState extends ConsumerState<RulesView> with PageMixin {
   void _load() {
     final raw = globalState.lastRuntimeConfig?['rule'];
     setState(() {
-      _rules =
-          raw is List ? raw.map((rule) => RuntimeRule.parse('$rule')).toList() : [];
+      _rules = raw is List
+          ? raw.map((rule) => RuntimeRule.parse('$rule')).toList()
+          : [];
     });
   }
 
@@ -186,7 +187,10 @@ class RuntimeRulesViewState extends ConsumerState<RulesView> with PageMixin {
                               color: _targetColor(
                                   context,
                                   switch (rule.route) {
-                                    SiteRoute.vpn => '',
+                                    SiteRoute.vpn ||
+                                    SiteRoute.reserve ||
+                                    SiteRoute.best =>
+                                      '',
                                     SiteRoute.direct => 'DIRECT',
                                     SiteRoute.block => 'REJECT',
                                     SiteRoute.zapret => 'Zapret ',
@@ -278,7 +282,10 @@ class RuntimeRulesViewState extends ConsumerState<RulesView> with PageMixin {
                               color: _targetColor(
                                   context,
                                   switch (rule.route) {
-                                    AppRoute.vpn => '',
+                                    AppRoute.vpn ||
+                                    AppRoute.reserve ||
+                                    AppRoute.best =>
+                                      '',
                                     AppRoute.direct => 'DIRECT',
                                     AppRoute.block => 'REJECT',
                                   }),

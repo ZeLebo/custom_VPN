@@ -1,0 +1,278 @@
+import Darwin
+import Foundation
+
+public actor NativeLocalRuntime {
+    private let executable: URL
+    private let directory: URL
+    private var providerCache: URL { directory.appendingPathComponent("provider-cache", isDirectory: true) }
+    private var engine: CoreEngine?
+    private var engineHome: URL?
+    private var providerPaths: Set<String> = []
+    private var port: UInt16?
+    private var tunnelInterface: String?
+    private var busy = false
+    private var closed = false
+    private var revision = 0
+
+    public init(executable: URL, directory: URL) {
+        self.executable = executable
+        self.directory = directory
+    }
+
+    public func replace(
+        configuration: Data,
+        selected: [String: String] = [:],
+        useTunnel: Bool = false,
+        importedProviderCache: URL? = nil,
+        outboundInterface: String? = nil,
+        activate: (@Sendable (_ newPort: UInt16, _ previousPort: UInt16?) async throws -> Void)? = nil
+    ) async throws -> UInt16 {
+        guard !closed, !busy else { throw Failure.busy }
+        busy = true
+        defer { busy = false }
+        let candidateRevision = revision
+
+        // setupConfig may bind immediately. Prepare a replacement on port zero
+        // while the current listener still serves the system proxy.
+        let nextPort = try port ?? LoopbackProxy.freePort()
+        let scoped = try Self.isolatedConfiguration(configuration, port: port == nil ? nextPort : 0,
+                                                    tunnel: useTunnel, outboundInterface: outboundInterface)
+        let nextProviderPaths = try NativeProviderCache.paths(from: scoped)
+        if useTunnel, tunnelInterface == nil, !((await Self.tunnelRoutes()).isEmpty) { throw Failure.otherTunnel }
+        let home = try makeHome()
+        var candidate: CoreEngine?
+        var previousPaused = false
+        do {
+            let sources = [engineHome.map(Self.providerFolder), providerCache, importedProviderCache].compactMap { $0 }
+            try NativeProviderCache.copy(nextProviderPaths, from: sources, into: Self.providerFolder(home))
+            let nextEngine = try await CoreEngine.launch(executable: executable, homeDirectory: home, existingTunnelCore: useTunnel)
+            candidate = nextEngine
+            try await nextEngine.configure(scoped, selected: selected)
+            if let engine {
+                try await nextEngine.setMixedPort(nextPort)
+                try Task.checkCancellation()
+                guard !closed, revision == candidateRevision else { throw CancellationError() }
+                try await engine.setListenersEnabled(false)
+                previousPaused = true
+            }
+            let before = useTunnel ? await Self.tunnelRoutes() : []
+            try await nextEngine.setListenersEnabled(true)
+            guard await verify(nextPort) else { throw Failure.listenerUnavailable }
+            var nextInterface: String?
+            if useTunnel {
+                for _ in 0..<12 {
+                    nextInterface = await Self.tunnelRoutes().subtracting(before).sorted().first
+                    if nextInterface != nil { break }
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                }
+                guard nextInterface != nil else { throw Failure.tunnelUnavailable }
+            }
+            try Task.checkCancellation()
+            guard !closed, revision == candidateRevision else { throw CancellationError() }
+            if nextPort != port, let activate { try await activate(nextPort, port) }
+            guard !closed, revision == candidateRevision else { throw CancellationError() }
+            let previous = engine
+            let previousHome = engineHome
+            let previousPaths = providerPaths
+            engine = nextEngine
+            engineHome = home
+            providerPaths = nextProviderPaths
+            port = nextPort
+            tunnelInterface = nextInterface
+            await dispose(previous, home: previousHome, saveProviderPaths: previousPaths)
+            return nextPort
+        } catch {
+            if useTunnel { try? await candidate?.setListenersEnabled(false) }
+            await dispose(candidate, home: home)
+            if previousPaused, !closed, revision == candidateRevision {
+                try? await engine?.setListenersEnabled(true)
+                if tunnelInterface != nil { tunnelInterface = await Self.tunnelRoutes().sorted().first }
+            }
+            throw error
+        }
+    }
+
+    public func readProfiles(at files: [URL]) async throws -> [Data] {
+        guard !closed else { throw Failure.busy }
+        let home = try makeHome()
+        var parser: CoreEngine?
+        do {
+            let engine = try await CoreEngine.launch(executable: executable, homeDirectory: home, parseOnly: true)
+            parser = engine
+            var data: [Data] = []
+            for file in files {
+                try Task.checkCancellation()
+                data.append(try await engine.profileJSON(at: file))
+            }
+            await dispose(parser, home: home)
+            return data
+        } catch {
+            await dispose(parser, home: home)
+            throw error
+        }
+    }
+
+    public func proxies() async throws -> [String: CoreEngine.Proxy] {
+        guard let engine, !busy else { return [:] }
+        return try await engine.proxies()
+    }
+
+    public func select(proxy: String, in group: String) async throws {
+        guard let engine, !busy else { throw Failure.busy }
+        try await engine.select(proxy: proxy, in: group)
+    }
+
+    public func delay(proxy: String, url: String) async throws -> Int? {
+        guard let engine, !busy else { throw Failure.busy }
+        return try await engine.delay(proxy: proxy, url: url)
+    }
+
+    public func connections() async throws -> [CoreEngine.Connection] {
+        guard let engine, !busy else { return [] }
+        return try await engine.connections()
+    }
+
+    public func closeConnection(_ id: String) async throws {
+        guard let engine, !busy else { throw Failure.busy }
+        try await engine.closeConnection(id)
+    }
+
+    public func activePort(checkTunnelRoutes: Bool = true) async -> UInt16? {
+        guard let port else { return nil }
+        if let tunnelInterface {
+            guard if_nametoindex(tunnelInterface) != 0 else { return nil }
+            if checkTunnelRoutes, !(await Self.tunnelRoutes(until: tunnelInterface)).contains(tunnelInterface) { return nil }
+        }
+        guard await verify(port), self.port == port else { return nil }
+        return port
+    }
+
+    public func stop() async {
+        revision += 1
+        let previous = engine
+        let previousHome = engineHome
+        let previousProviderPaths = providerPaths
+        engine = nil
+        engineHome = nil
+        providerPaths = []
+        port = nil
+        tunnelInterface = nil
+        try? await previous?.setListenersEnabled(false)
+        await dispose(previous, home: previousHome, saveProviderPaths: previousProviderPaths)
+    }
+
+    public func shutdown() async {
+        closed = true
+        await stop()
+    }
+
+    private func verify(_ port: UInt16) async -> Bool {
+        await Task.detached { LoopbackProxy.confirmsSOCKS(port: port) }.value
+    }
+
+    private func dispose(_ engine: CoreEngine?, home: URL?, saveProviderPaths: Set<String> = []) async {
+        await engine?.close()
+        if let home {
+            try? NativeProviderCache.copy(saveProviderPaths, from: [Self.providerFolder(home)], into: providerCache)
+            try? FileManager.default.removeItem(at: home)
+        }
+    }
+
+    private static func providerFolder(_ home: URL) -> URL {
+        home.appendingPathComponent(NativeProviderCache.path, isDirectory: true)
+    }
+
+    private func makeHome() throws -> URL {
+        let home = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return home
+    }
+
+    static func isolatedConfiguration(_ data: Data, port: UInt16, tunnel: Bool = false, outboundInterface: String? = nil) throws -> Data {
+        guard var config = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure.invalidProfile }
+        for key in ["port", "socks-port", "redir-port", "tproxy-port"] { config[key] = 0 }
+        for key in ["external-controller", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "external-ui", "external-ui-url", "ss-config", "vmess-config", "interface-name"] { config[key] = "" }
+        if let outboundInterface {
+            guard !tunnel, if_nametoindex(outboundInterface) != 0 else { throw Failure.invalidProfile }
+            config["interface-name"] = outboundInterface
+        }
+        for key in ["listeners", "authentication", "skip-auth-prefixes", "lan-disallowed-ips"] { config[key] = [] }
+        config["lan-allowed-ips"] = ["127.0.0.1/32"]
+        config["bind-address"] = "127.0.0.1"
+        config["allow-lan"] = false
+        config["mixed-port"] = Int(port)
+        if tunnel {
+            // TUN uses the internal resolver. Never expose a profile's DNS listener on the LAN.
+            if var dns = config["dns"] as? [String: Any], let listen = dns["listen"] as? String, !listen.isEmpty {
+                if let separator = listen.lastIndex(of: ":"), let port = UInt16(listen[listen.index(after: separator)...]) {
+                    dns["listen"] = "127.0.0.1:\(port)"
+                } else {
+                    dns.removeValue(forKey: "listen")
+                }
+                config["dns"] = dns
+            }
+            var tun = config["tun"] as? [String: Any] ?? [:]
+            tun["enable"] = true
+            config["tun"] = tun
+            // A LAN resolver may bypass TUN. Match visible HTTP hosts and TLS/QUIC
+            // server names on IP-only flows without changing the destination IP.
+            var sniffer = config["sniffer"] as? [String: Any] ?? [:]
+            if (config["mode"] as? String ?? "rule") == "rule",
+               sniffer["enable"] as? Bool != true,
+               (sniffer["sniff"] as? [String: Any] ?? [:]).isEmpty,
+               (sniffer["sniffing"] as? [String] ?? []).isEmpty {
+                sniffer["enable"] = true
+                sniffer["parse-pure-ip"] = true
+                sniffer["override-destination"] = false
+                sniffer["force-dns-mapping"] = false
+                sniffer["sniff"] = ["HTTP": ["ports": ["80"]], "TLS": ["ports": ["443"]], "QUIC": ["ports": ["443"]]]
+                config["sniffer"] = sniffer
+            }
+        } else {
+            config["tun"] = ["enable": false]
+            config["dns"] = ["enable": false]
+        }
+        config["tuic-server"] = ["enable": false]
+        return try JSONSerialization.data(withJSONObject: config)
+    }
+
+    private static func tunnelRoutes(until expected: String? = nil) async -> Set<String> {
+        await Task.detached {
+            let candidates = ["1.1.1.1", "8.8.8.8", "9.9.9.9"]
+            var routes = Set<String>()
+            for destination in candidates {
+                let process = Process()
+                let output = Pipe()
+                process.executableURL = URL(fileURLWithPath: "/sbin/route")
+                process.arguments = ["-n", "get", destination]
+                process.standardOutput = output
+                process.standardError = FileHandle.nullDevice
+                guard (try? process.run()) != nil else { continue }
+                let response = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                process.waitUntilExit()
+                guard process.terminationStatus == 0 else { continue }
+                let fields = response.split(whereSeparator: \.isWhitespace)
+                guard let prefix = fields.firstIndex(of: "interface:"), fields.indices.contains(prefix + 1),
+                      fields[prefix + 1].hasPrefix("utun") else { continue }
+                let name = String(fields[prefix + 1])
+                routes.insert(name)
+                if name == expected { break }
+            }
+            return routes
+        }.value
+    }
+
+    private enum Failure: LocalizedError {
+        case invalidProfile, listenerUnavailable, tunnelUnavailable, otherTunnel, busy
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidProfile: return "Профиль не содержит конфигурацию"
+            case .listenerUnavailable: return "Mihomo не подтвердил локальный прокси"
+            case .tunnelUnavailable: return "Новый TUN не появился в таблице маршрутов"
+            case .otherTunnel: return "Другой VPN уже держит системный маршрут. Сначала остановите его"
+            case .busy: return "Предыдущая операция ещё выполняется или ядро закрыто"
+            }
+        }
+    }
+}

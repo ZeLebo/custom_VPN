@@ -19,6 +19,8 @@ class NativeMenuChannel {
       if (call.method == 'attach') attached = true;
       return handler(call);
     });
+    unawaited(channel.invokeMethod<void>('ready').onError<MissingPluginException>(
+        (error, stackTrace) {}));
   }
 
   void detach() {

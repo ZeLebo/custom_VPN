@@ -10,8 +10,30 @@ struct NativeMenuCheck {
         }
         let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
         let fixture = try JSONSerialization.jsonObject(with: data) as! [String: Any]
-        let catalogURL = URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent().appendingPathComponent("native-app-catalog-fixture.json")
+        let fixtureDirectory = URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent()
+        let catalogURL = fixtureDirectory.appendingPathComponent("native-app-catalog-fixture.json")
         let catalogs = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as! [String: Any]
+        let globalURL = fixtureDirectory.appendingPathComponent("native-vpn-global-fixture.json")
+        let globalFixture = try JSONSerialization.jsonObject(with: Data(contentsOf: globalURL)) as! [String: Any]
+        let reserveFixture = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureDirectory.appendingPathComponent("native-vpn-reserve-fixture.json"))) as! [String: Any]
+        let reserveState = try NativeMenuState.decode(reserveFixture)
+        precondition(reserveState.vpnSlots?.count == 2 && reserveState.reserveEnabled == true)
+        precondition(reserveState.siteRouteOptions?.contains(where: { $0.id == "best" }) == true)
+        var unsorted = reserveFixture
+        let mixed = ["block", "vpn", "reserve", "best", "direct", "vpn", "best"].enumerated().map { index, route in
+            ["id": "\(index)", "name": "item\(7 - index)", "route": route, "target": route]
+        }
+        unsorted["sites"] = mixed
+        unsorted["apps"] = mixed
+        let rules = try NativeMenuState.decode(unsorted)
+        for site in [true, false] {
+            precondition(rules.rulesForDisplay(site: site).map(\.id) == ["3", "6", "1", "5", "2", "4", "0"])
+        }
+        precondition(rules.sites.map(\.id) == mixed.map { $0["id"]! })
+        precondition(rules.runtimeRules.map(\.name) == reserveState.runtimeRules.map(\.name))
+        let globalState = try NativeMenuState.decode(globalFixture)
+        precondition(globalState.groups.count == 1)
+        precondition(globalState.currentServer?.name == "Автовыбор" && globalState.currentServer?.activeServer == "Финляндия")
         let state = try NativeMenuState.decode(fixture)
         precondition(state.initialized && state.currentProfile?.name == "VLESS")
         precondition(state.currentServer?.name == "🇳🇴 Норвегия")
@@ -35,6 +57,15 @@ struct NativeMenuCheck {
         let model = NativeMenuModel()
         var presented = false
         model.onPresentation = { presented = $0 }
+        var starting = fixture
+        starting["initialized"] = false
+        starting["revision"] = state.revision - 2
+        try model.receive(starting)
+        precondition(presented, "Startup must render the native loading screen")
+        model.legacy(["revision": state.revision - 1, "visible": true])
+        precondition(!presented, "Flutter startup dialogs must remain visible")
+        model.legacy(["revision": state.revision - 1, "visible": false])
+        precondition(presented, "Closing a startup dialog must return to the native loading screen")
         try model.receive(fixture)
         precondition(presented)
         model.legacy(["revision": state.revision + 2, "visible": true])
@@ -64,11 +95,23 @@ struct NativeMenuCheck {
         for appearance in ["light", "dark"] {
             NSApp.appearance = NSAppearance(named: appearance == "dark" ? .darkAqua : .aqua)
             for width in [375, 320] {
-                for page in ["home", "vpn", "zapret", "routes", "settings", "advanced", "application", "appPicker", "processes", "longRoutes"] {
+                for page in ["startup", "home", "vpn", "vpnGlobal", "vpnCompact", "vpnReserve", "zapret", "routes", "settings", "advanced", "application", "appPicker", "processes", "longRoutes", "inlineRoutes"] {
                     let model = NativeMenuModel()
-                    var snapshot = fixture
-                    snapshot["page"] = ["advanced", "application"].contains(page) ? "settings" : ["appPicker", "processes", "longRoutes"].contains(page) ? "routes" : page
+                    var snapshot = page == "vpnGlobal" ? globalFixture : page == "vpnReserve" ? reserveFixture : fixture
+                    snapshot["page"] = ["vpnGlobal", "vpnCompact", "vpnReserve"].contains(page) ? "vpn" : ["advanced", "application"].contains(page) ? "settings" : ["appPicker", "processes", "longRoutes"].contains(page) ? "routes" : page
                     snapshot["appearance"] = appearance
+                    if page == "inlineRoutes" {
+                        snapshot = reserveFixture
+                        snapshot["appearance"] = appearance
+                        snapshot["accent"] = UInt32(0xfff2b078)
+                        snapshot["page"] = "routes"
+                        snapshot["sites"] = [
+                            ["id": "cli.example.org", "name": "cli.example.org", "route": "vpn", "target": "VPN (MAIN)"],
+                            ["id": "app.example.org", "name": "app.example.org", "route": "best", "target": "BEST VPN"],
+                            ["id": "api.example.net", "name": "api.example.net", "route": "reserve", "target": "VPN (RESERV)"]
+                        ]
+                    }
+                    if page == "startup" { snapshot["initialized"] = false }
                     if page == "longRoutes" {
                         snapshot["sites"] = (1...30).map { ["id": "example\($0).com", "name": "example\($0).com", "route": "vpn", "target": "VPN"] }
                     }
@@ -84,7 +127,7 @@ struct NativeMenuCheck {
                     let detail = ["advanced", "application"].contains(page) ? page : ["appPicker", "processes"].contains(page) ? "appPicker" : ""
                     let root: AnyView = page == "processes"
                         ? AnyView(NativeAppPicker(model: model, cancel: {}, manual: {}, kind: "processes").padding(12).frame(width: CGFloat(width), height: 600).background(MenuPalette.adaptive(0xf1f3f5, 0x242629)).preferredColorScheme(appearance == "dark" ? .dark : .light))
-                        : AnyView(NativeMenuView(model: model, width: CGFloat(width), detail: detail))
+                        : AnyView(NativeMenuView(expandedVpnSlots: ["vpn", "vpnGlobal"].contains(page) ? ["main"] : [], model: model, width: CGFloat(width), detail: detail))
                     let host = NSHostingView(rootView: root)
                     let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -10000, y: -10000), size: size), styleMask: .borderless, backing: .buffered, defer: false)
                     window.contentView = host
@@ -108,7 +151,7 @@ struct NativeMenuCheck {
                             }
                         }
                     }
-                    if page == "vpn" {
+                    if page == "vpn" || page == "vpnGlobal" {
                         // Local window events exercise the real Button hit regions.
                         // No global mouse events or running VPN services are used.
                         window.orderBack(nil)
@@ -117,11 +160,12 @@ struct NativeMenuCheck {
                             if let args { actions.append(args) }
                             completion(snapshot)
                         }
-                        let clicks: [(CGFloat, CGFloat, String, String)] = [
+                        let clicks: [(CGFloat, CGFloat, String, String?)] = [
                             (48, 25, "navigate", "home"), // Icon, positive control.
                             (18, 35, "navigate", "home"), // Blank edge of an inactive tab.
-                            (40, 299, "server", "🇳🇴 Норвегия"),
-                            (CGFloat(width) / 2, 360, "server", "🇫🇮 Финляндия"), // Empty row space.
+                            (CGFloat(width) - 60, 253, "pingNodes", nil),
+                            (40, 299, "server", page == "vpnGlobal" ? "Автовыбор" : "🇳🇴 Норвегия"),
+                            (CGFloat(width) / 2, 360, "server", page == "vpnGlobal" ? "Норвегия" : "🇫🇮 Финляндия"), // Empty row space.
                         ]
                         for (x, y, action, value) in clicks {
                             actions.removeAll()
@@ -135,6 +179,8 @@ struct NativeMenuCheck {
                                 fputs("Native hit check failed: \(action) at (\(x), \(y)), width \(width), \(appearance); received \(actions)\n", stderr)
                                 exit(1)
                             }
+                            if action == "server" { precondition(actions[0]["group"] as? String == "servers") }
+                            if action == "pingNodes" { precondition(actions[0]["slot"] as? String == "main") }
                         }
                         window.orderOut(nil)
                     }
@@ -142,6 +188,45 @@ struct NativeMenuCheck {
                     host.cacheDisplay(in: host.bounds, to: bitmap)
                     guard let png = bitmap.representation(using: .png, properties: [:]) else { fatalError("No PNG data") }
                     try png.write(to: directory.appendingPathComponent("\(page)-\(width)-\(appearance).png"))
+                    if page == "inlineRoutes" {
+                        window.orderBack(nil)
+                        func click(_ x: CGFloat, _ y: CGFloat) {
+                            let point = host.convert(NSPoint(x: x, y: host.isFlipped ? y : 600 - y), to: nil)
+                            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                                let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+                                NSApp.sendEvent(event)
+                            }
+                            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+                        }
+                        let observer = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { note in
+                            guard let menu = note.object as? NSMenu else { return }
+                            let index = menu.indexOfItem(withTitle: "VPN (RESERV)")
+                            RunLoop.main.perform(inModes: [.eventTracking]) {
+                                if index >= 0 { menu.performActionForItem(at: index) }
+                                menu.cancelTracking()
+                            }
+                        }
+                        func checkSave(_ action: String, _ name: String) {
+                            precondition(actions.count == 1)
+                            let args = actions.removeFirst()
+                            precondition(args["action"] as? String == action && args["value"] as? String == "reserve")
+                            precondition(args["name"] as? String == name && args["previous"] as? String == name)
+                        }
+                        click(CGFloat(width) - 76, 301)
+                        checkSave("saveSite", "app.example.org")
+                        click(CGFloat(width) - 76, 508)
+                        checkSave("saveApp", "codex")
+                        click(45, 338)
+                        click(135, 197)
+                        NotificationCenter.default.removeObserver(observer)
+                        precondition(actions.isEmpty)
+                        let editor = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+                        host.cacheDisplay(in: host.bounds, to: editor)
+                        try editor.representation(using: .png, properties: [:])!.write(to: directory.appendingPathComponent("editSite-\(width)-\(appearance).png"))
+                        click(CGFloat(width) - 45, 232)
+                        checkSave("saveSite", "cli.example.org")
+                        window.orderOut(nil)
+                    }
                     if page == "appPicker" || page == "processes" {
                         window.orderBack(nil)
                         let rows: [CGFloat] = page == "appPicker" ? [218] : [155, 211]
@@ -162,7 +247,7 @@ struct NativeMenuCheck {
                 }
             }
         }
-        print("Rendered 40 production SwiftUI snapshots, including app/process selection, all settings and long rules")
+        print("Rendered 64 SwiftUI snapshots. Inline site and app route changes and editor save passed")
         print("Long rules remain scrollable without scrollbar gutters, including legacy scroller style")
         print("Native clicks on icons, tab padding and server row whitespace passed")
         print("Native application selection, process multiselection and save actions passed")

@@ -30,15 +30,15 @@ import (
 )
 
 var (
-	currentConfig     *config.Config
-	version           atomic.Int32
-	isRunning         = false
-	runLock           sync.Mutex
-	testDelaySem      = semaphore.NewWeighted(50)
-	proxyDescMu       sync.RWMutex
-	proxyDescriptions = map[string]string{}
-	pendingTunEnable      = false
-	currentTestURL        = "https://www.gstatic.com/generate_204"
+	currentConfig          *config.Config
+	version                atomic.Int32
+	isRunning              = false
+	runLock                sync.Mutex
+	testDelaySem           = semaphore.NewWeighted(50)
+	proxyDescMu            sync.RWMutex
+	proxyDescriptions      = map[string]string{}
+	pendingTunEnable       = false
+	currentTestURL         = "https://www.gstatic.com/generate_204"
 	minHealthCheckInterval = 5 * time.Second
 )
 
@@ -354,7 +354,8 @@ func updateConfig(params *UpdateParams) {
 			route.SetUIPath(currentConfig.Controller.ExternalUI)
 		}
 		route.ReCreateServer(&route.Config{
-			Addr: currentConfig.Controller.ExternalController,
+			Addr:   currentConfig.Controller.ExternalController,
+			Secret: currentConfig.Controller.Secret,
 		})
 	}
 
@@ -384,7 +385,11 @@ func updateConfig(params *UpdateParams) {
 func setupConfig(params *SetupParams) error {
 	runLock.Lock()
 	defer runLock.Unlock()
-	var err error
+	parseStart := time.Now()
+	nextConfig, err := config.ParseRawConfig(params.Config)
+	if err != nil {
+		return err
+	}
 
 	extractProxyDescriptionsFromRaw(params.Config)
 	computeMinHealthCheckInterval(params.Config)
@@ -393,12 +398,7 @@ func setupConfig(params *SetupParams) error {
 		currentTestURL = params.TestURL
 	}
 
-	parseStart := time.Now()
-	currentConfig, err = config.ParseRawConfig(params.Config)
-	if err != nil {
-		log.Errorln("[Config] ParseRawConfig failed, falling back to default: %v", err)
-		currentConfig, _ = config.ParseRawConfig(config.DefaultRawConfig())
-	}
+	currentConfig = nextConfig
 	log.Infoln("[Setup] ParseRawConfig took %s", time.Since(parseStart))
 	pendingTunEnable = currentConfig.General.Tun.Enable
 	if runtime.GOOS == "android" || !isRunning {
@@ -416,7 +416,8 @@ func setupConfig(params *SetupParams) error {
 		route.SetUIPath(currentConfig.Controller.ExternalUI)
 	}
 	route.ReCreateServer(&route.Config{
-		Addr: currentConfig.Controller.ExternalController,
+		Addr:   currentConfig.Controller.ExternalController,
+		Secret: currentConfig.Controller.Secret,
 	})
 	patchSelectGroup(params.SelectedMap)
 	updateListeners()

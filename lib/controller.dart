@@ -96,7 +96,8 @@ class AppController {
       }
     }
 
-    commonPrint.log('[initForegroundCache] profileName="$profileName" serviceName="$serviceName"');
+    commonPrint.log(
+        '[initForegroundCache] profileName="$profileName" serviceName="$serviceName"');
     vpn?.updateProfileInfo(
       profileName: profileName,
       serviceName: serviceName,
@@ -293,7 +294,8 @@ class AppController {
                 autoRun: effectiveSettings.contains('autostart'),
                 autoCheckUpdate: effectiveSettings.contains('autoupdate'),
                 openLogs: effectiveSettings.contains('openlogs'),
-                closeConnections: effectiveSettings.contains('closeconnections'),
+                closeConnections:
+                    effectiveSettings.contains('closeconnections'),
               ));
     } catch (e) {
       // Silently ignore subscription settings errors
@@ -425,65 +427,65 @@ class AppController {
 
   Future<void> updateProfile(Profile profile) async {
     _ref.read(profilesProvider.notifier).setProfile(
-      profile.copyWith(isUpdating: true),
-    );
+          profile.copyWith(isUpdating: true),
+        );
     try {
-    final prefs = await SharedPreferences.getInstance();
-    final shouldSend = prefs.getBool('sendDeviceHeaders') ?? true;
-    final newProfile = await profile.update(
-      shouldSendHeaders: shouldSend,
-    );
+      final prefs = await SharedPreferences.getInstance();
+      final shouldSend = prefs.getBool('sendDeviceHeaders') ?? false;
+      final newProfile = await profile.update(
+        shouldSendHeaders: shouldSend,
+      );
 
-    final mergedHeaders = Map<String, String>.from(profile.providerHeaders)
-      ..addAll(newProfile.providerHeaders);
-    for (final key in ['announce', 'support-url']) {
-      if (!newProfile.providerHeaders.containsKey(key)) {
-        mergedHeaders.remove(key);
+      final mergedHeaders = Map<String, String>.from(profile.providerHeaders)
+        ..addAll(newProfile.providerHeaders);
+      for (final key in ['announce', 'support-url']) {
+        if (!newProfile.providerHeaders.containsKey(key)) {
+          mergedHeaders.remove(key);
+        }
       }
-    }
-    final mergedProfile = newProfile.copyWith(
-      providerHeaders: mergedHeaders,
-      isUpdating: false,
-    );
+      final mergedProfile = newProfile.copyWith(
+        providerHeaders: mergedHeaders,
+        isUpdating: false,
+      );
 
-    // Apply the header-driven app settings (theme/flclashx-hex, flclashx-settings,
-    // flclashx-custom view/widgets, etc.) ONLY when the updated profile is the ACTIVE
-    // one. Otherwise auto-updating a background profile would push its headers into the
-    // global settings and clobber the active profile's ("last updated wins"). Mirrors
-    // the active-profile gate on applyProfileDebounce below; the reactive header
-    // providers (background / global-mode / server-info) already read the active profile.
-    if (mergedHeaders.isNotEmpty &&
-        profile.id == _ref.read(currentProfileIdProvider)) {
-      _applyAllHeaderSettings(mergedProfile, isNewProfile: false);
-    }
+      // Apply the header-driven app settings (theme/flclashx-hex, flclashx-settings,
+      // flclashx-custom view/widgets, etc.) ONLY when the updated profile is the ACTIVE
+      // one. Otherwise auto-updating a background profile would push its headers into the
+      // global settings and clobber the active profile's ("last updated wins"). Mirrors
+      // the active-profile gate on applyProfileDebounce below; the reactive header
+      // providers (background / global-mode / server-info) already read the active profile.
+      if (mergedHeaders.isNotEmpty &&
+          profile.id == _ref.read(currentProfileIdProvider)) {
+        _applyAllHeaderSettings(mergedProfile, isNewProfile: false);
+      }
 
-    final showHwidLimit = mergedHeaders['x-hwid-max-devices-reached']?.toLowerCase() == 'true';
-    final announceText = mergedHeaders['announce'];
-    if (showHwidLimit && announceText != null && announceText.isNotEmpty) {
-      _showHwidLimitNotice(announceText, mergedHeaders['support-url']);
-    }
+      final showHwidLimit =
+          mergedHeaders['x-hwid-max-devices-reached']?.toLowerCase() == 'true';
+      final announceText = mergedHeaders['announce'];
+      if (showHwidLimit && announceText != null && announceText.isNotEmpty) {
+        _showHwidLimitNotice(announceText, mergedHeaders['support-url']);
+      }
 
-    if (mergedHeaders['x-hwid-not-supported']?.toLowerCase() == 'true') {
-      _showHwidNotSupportedNotice();
-    }
+      if (mergedHeaders['x-hwid-not-supported']?.toLowerCase() == 'true') {
+        _showHwidNotSupportedNotice();
+      }
 
-    _ref
-        .read(profilesProvider.notifier)
-        .setProfile(mergedProfile);
+      _ref.read(profilesProvider.notifier).setProfile(mergedProfile);
 
-    if (profile.id == _ref.read(currentProfileIdProvider)) {
-      applyProfileDebounce(silence: true);
-    }
+      if (profile.id == _ref.read(currentProfileIdProvider) ||
+          vpnSlots.enabled && profile.id == vpnSlots.profileId) {
+        applyProfileDebounce(silence: true);
+      }
 
-    // Check subscription expiration and show notification if needed
-    unawaited(SubscriptionNotificationService.checkAndNotify(newProfile)
-        .catchError((e) {
-      commonPrint.log("Error checking subscription: $e");
-    }));
+      // Check subscription expiration and show notification if needed
+      unawaited(SubscriptionNotificationService.checkAndNotify(newProfile)
+          .catchError((e) {
+        commonPrint.log("Error checking subscription: $e");
+      }));
     } catch (e) {
       _ref.read(profilesProvider.notifier).setProfile(
-        profile.copyWith(isUpdating: false),
-      );
+            profile.copyWith(isUpdating: false),
+          );
       rethrow;
     }
   }
@@ -740,6 +742,13 @@ class AppController {
       // already applied and skip it, leaving a degraded executor in place.
       throw message;
     }
+    globalState.lastRuntimeConfig = params.config;
+    if ((params.config['proxy-providers'] as Map? ?? {}).isNotEmpty &&
+        zapret.isAvailable) {
+      await zapret.syncVpnServers(params.config);
+      final error = await zapret.syncSiteRules();
+      if (error != null) throw StateError(error);
+    }
     lastProfileModified = await _ref.read(
       currentProfileProvider.select(
         (state) => state?.profileLastModified,
@@ -800,7 +809,6 @@ class AppController {
     _ref.read(requestsProvider.notifier).value = FixedList(maxLength);
     globalState.cacheHeightMap = {};
     globalState.cacheScrollPosition = {};
-
   }
 
   void updateBrightness(Brightness brightness) {
@@ -957,13 +965,15 @@ class AppController {
   Future<void> changeProxy({
     required String groupName,
     required String proxyName,
+    bool requireSuccess = false,
   }) async {
-    await clashCore.changeProxy(
+    final error = await clashCore.changeProxy(
       ChangeProxyParams(
         groupName: groupName,
         proxyName: proxyName,
       ),
     );
+    if (requireSuccess && error.isNotEmpty) throw StateError(error);
     if (_ref.read(appSettingProvider).closeConnections) {
       clashCore.closeConnections();
     }
@@ -1441,7 +1451,7 @@ class AppController {
       final profile = await commonScaffoldState?.loadingRun<Profile>(
         () async {
           final prefs = await SharedPreferences.getInstance();
-          final shouldSend = prefs.getBool('sendDeviceHeaders') ?? true;
+          final shouldSend = prefs.getBool('sendDeviceHeaders') ?? false;
           return Profile.normal(url: url).update(shouldSendHeaders: shouldSend);
         },
         title: "${appLocalizations.add}${appLocalizations.profile}",
@@ -1451,7 +1461,8 @@ class AppController {
         _applyAllHeaderSettings(profile, isNewProfile: true);
 
         final headers = profile.providerHeaders;
-        final showHwidLimit = headers['x-hwid-max-devices-reached']?.toLowerCase() == 'true';
+        final showHwidLimit =
+            headers['x-hwid-max-devices-reached']?.toLowerCase() == 'true';
         final announceText = headers['announce'];
         if (showHwidLimit && announceText != null && announceText.isNotEmpty) {
           _showHwidLimitNotice(announceText, headers['support-url']);
@@ -1475,7 +1486,7 @@ class AppController {
   /// Throws on failure (network / invalid config) so the caller can surface it.
   Future<void> addProfileFromUrlForSync(String url) async {
     final prefs = await SharedPreferences.getInstance();
-    final shouldSend = prefs.getBool('sendDeviceHeaders') ?? true;
+    final shouldSend = prefs.getBool('sendDeviceHeaders') ?? false;
     final profile =
         await Profile.normal(url: url).update(shouldSendHeaders: shouldSend);
     _applyAllHeaderSettings(profile, isNewProfile: true);
@@ -1743,6 +1754,12 @@ class AppController {
   }
 
   void updateCurrentSelectedMap(String groupName, String proxyName) {
+    if ({mainVpn, reserveVpn, bestVpn}.contains(groupName)) return;
+    if (groupName.startsWith(reservePrefix)) {
+      vpnSlots.select(
+          originalReserveName(groupName), originalReserveName(proxyName));
+      return;
+    }
     final currentProfile = _ref.read(currentProfileProvider);
     if (currentProfile != null &&
         currentProfile.selectedMap[groupName] != proxyName) {
@@ -1872,6 +1889,14 @@ class AppController {
       final archive = Archive();
       archive.addJson("config.json", configJson);
       archive.addDirectoryToArchive(profilesPath, homeDirPath);
+      final settingsDir = join(Platform.environment['HOME'] ?? '', 'Library',
+          'Application Support', 'CustomVPN');
+      for (final name in customVpnBackupFiles) {
+        final file = File(join(settingsDir, name));
+        if (file.existsSync())
+          archive.addFile(
+              ArchiveFile.bytes('customvpn/$name', file.readAsBytesSync()));
+      }
       final zipEncoder = ZipEncoder();
       return zipEncoder.encode(archive);
     });
@@ -1892,10 +1917,29 @@ class AppController {
       return zipDecoder.decodeBytes(data);
     });
     final homeDirPath = await appPath.homeDirPath;
-    final configs =
-        archive.files.where((item) => item.name.endsWith(".json")).toList();
-    final profiles =
-        archive.files.where((item) => !item.name.endsWith(".json"));
+    for (final entry in archive.files) {
+      if (entry.isSymbolicLink)
+        throw const FormatException('Архив содержит символическую ссылку');
+      safeArchivePath(homeDirPath, entry.name);
+      if (entry.isFile && entry.name.startsWith('customvpn/')) {
+        if (jsonDecode(utf8.decode(entry.content)) is! Map)
+          throw const FormatException('Неверный формат настроек в архиве');
+      }
+      if (entry.isFile &&
+          entry.name != 'config.json' &&
+          entry.name != 'clashConfig.json' &&
+          !entry.name.startsWith('$profilesDirectoryName/') &&
+          !customVpnBackupFiles
+              .any((name) => entry.name == 'customvpn/$name')) {
+        throw const FormatException('Неизвестный файл в резервной копии');
+      }
+    }
+    final configs = archive.files
+        .where((item) =>
+            item.name == 'config.json' || item.name == 'clashConfig.json')
+        .toList();
+    final profiles = archive.files
+        .where((item) => item.name.startsWith('$profilesDirectoryName/'));
     final configIndex =
         configs.indexWhere((config) => config.name == "config.json");
     if (configIndex == -1) throw "invalid backup file";
@@ -1907,7 +1951,7 @@ class AppController {
     );
     for (final profile in profiles) {
       if (!profile.isFile) continue;
-      final filePath = join(homeDirPath, profile.name);
+      final filePath = safeArchivePath(homeDirPath, profile.name);
       final file = File(filePath);
       await file.create(recursive: true);
       await file.writeAsBytes(profile.content);
@@ -1925,6 +1969,25 @@ class AppController {
           ),
         ),
       );
+    }
+    if (recoveryOption != RecoveryOption.onlyProfiles) {
+      final settingsDir = join(Platform.environment['HOME'] ?? '', 'Library',
+          'Application Support', 'CustomVPN');
+      for (final name in customVpnBackupFiles) {
+        final entry = archive.files
+            .where((item) => item.name == 'customvpn/$name')
+            .firstOrNull;
+        if (entry == null) continue;
+        final file = File(safeArchivePath(settingsDir, name));
+        await file.parent.create(recursive: true);
+        final pending = File('${file.path}.tmp');
+        await pending.writeAsBytes(entry.content, flush: true);
+        await pending.rename(file.path);
+      }
+      appRules.reload();
+      siteRules.reload();
+      vpnSlots.reload();
+      siteDependencies.reload();
     }
     _recovery(
       tempConfig,
@@ -1965,7 +2028,7 @@ class AppController {
       _ref.read(scriptStateProvider.notifier).value = config.scriptProps;
     }
     final currentProfile = _ref.read(currentProfileProvider);
-    if (currentProfile == null) {
+    if (currentProfile == null && profiles.isNotEmpty) {
       _ref.read(currentProfileIdProvider.notifier).value = profiles.first.id;
     }
     savePreferencesDebounce();

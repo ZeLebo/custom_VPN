@@ -180,7 +180,7 @@ class Proxy extends ProxyPlatform {
     try {
       final devices = await _getNetworkDeviceListWithMacos();
       for (final dev in devices) {
-        await Future.wait([
+        final commands = [
           Process.run(
             "/usr/sbin/networksetup",
             ["-setwebproxystate", dev, "on"],
@@ -210,10 +210,12 @@ class Proxy extends ProxyPlatform {
             [
               "-setproxybypassdomains",
               dev,
-              bypassDomain.join(","),
+              ...(bypassDomain.isEmpty ? ['Empty'] : bypassDomain),
             ],
           ),
-        ]);
+        ];
+        final results = await Future.wait(commands);
+        if (results.any((result) => result.exitCode != 0)) return false;
       }
       return true;
     } catch (e) {

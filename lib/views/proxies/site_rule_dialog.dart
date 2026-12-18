@@ -52,7 +52,8 @@ class _SiteRuleDialogState extends State<SiteRuleDialog> {
 
   @override
   Widget build(BuildContext context) => CommonDialog(
-        title: widget.initialRule == null ? 'Добавить сайт' : 'Изменить маршрут',
+        title:
+            widget.initialRule == null ? 'Добавить сайт' : 'Изменить маршрут',
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(),
@@ -93,7 +94,10 @@ class _SiteRuleDialogState extends State<SiteRuleDialog> {
               decoration: const InputDecoration(labelText: 'Маршрут'),
               items: [
                 for (final route in SiteRoute.values)
-                  DropdownMenuItem(value: route, child: Text(route.label)),
+                  if (vpnSlots.enabled ||
+                      route == _route ||
+                      !{SiteRoute.reserve, SiteRoute.best}.contains(route))
+                    DropdownMenuItem(value: route, child: Text(route.label)),
               ],
               onChanged: (route) {
                 if (route != null) setState(() => _route = route);

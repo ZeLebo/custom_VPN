@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flclashx/common/app_rules.dart';
 import 'package:flclashx/common/routing.dart';
 import 'package:flclashx/common/site_rules.dart';
+import 'package:flclashx/common/vpn_slots.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -310,6 +311,74 @@ void main() {
   });
 
   group('manual service routing', () {
+    Map<String, dynamic> dualConfig() {
+      final raw = config();
+      mergeReserveConfig(raw, config(), 'VPN', 'VPN');
+      return raw;
+    }
+
+    test('both services use their own BEST VPN for every VPN rule', () {
+      for (final stopped in [false, true]) {
+        final raw = dualConfig();
+        final result = patch(
+          raw: raw,
+          enabled: !stopped,
+          automatic: false,
+          manualRoutes: {
+            for (final service in zapretRoutes)
+              service.name: stopped ? ServicePath.zapret : ServicePath.vpn,
+          },
+        );
+        for (final service in zapretRoutes) {
+          final target = '$bestVpn / ${service.name}';
+          expect(result, containsAll(service.rules.map((r) => '$r,$target')));
+          final group = (raw['proxy-groups'] as List)
+              .singleWhere((g) => g['name'] == target);
+          expect(group['type'], 'url-test');
+          expect(group['proxies'], [mainVpn, reserveVpn]);
+          expect(group['url'], service.testUrl);
+        }
+      }
+    });
+
+    test('automatic and explicit service Zapret fall back to BEST VPN', () {
+      for (final automatic in [false, true]) {
+        final raw = dualConfig();
+        final result = patch(
+          raw: raw,
+          automatic: automatic,
+          sites: automatic
+              ? []
+              : [
+                  SiteRule(domain: 'youtube.com', route: SiteRoute.zapret),
+                  SiteRule(domain: 'discord.com', route: SiteRoute.zapret),
+                ],
+        );
+        for (final service in zapretRoutes) {
+          final fallback = (raw['proxy-groups'] as List)
+              .singleWhere((g) => g['name'] == service.group);
+          expect(fallback['proxies'], ['DIRECT', '$bestVpn / ${service.name}']);
+          expect(result, contains('${service.rules.first},${service.group}'));
+        }
+      }
+    });
+
+    test('explicit MAIN site and application routes keep their priority', () {
+      apps.put(const AppRule(app: 'browser', route: AppRoute.vpn));
+      final result = patch(
+        raw: dualConfig(),
+        automatic: false,
+        manualRoutes: {'YouTube': ServicePath.vpn, 'Discord': ServicePath.zapret},
+        sites: [SiteRule(domain: 'youtube.com', route: SiteRoute.vpn)],
+      );
+      final explicit = result.indexOf('DOMAIN-SUFFIX,youtube.com,VPN');
+      final service = result.indexOf('DOMAIN-SUFFIX,youtube.com,$bestVpn / YouTube');
+      expect(explicit, greaterThanOrEqualTo(0));
+      expect(service, greaterThan(explicit));
+      expect(result, contains('DOMAIN-SUFFIX,discord.com,DIRECT'));
+      expect(result, contains('PROCESS-NAME,browser,VPN'));
+    });
+
     test('VPN routes work without a bundled Zapret; other platforms keep profile routing', () {
       final mac = patch(available: false, automatic: false,
         manualRoutes: {'YouTube': ServicePath.zapret, 'Discord': ServicePath.vpn});

@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' show Pointer;
-import 'dart:io' show Platform;
+import 'dart:io' show Platform, InternetAddress, ServerSocket;
 
 import 'package:animations/animations.dart';
 import 'package:dio/dio.dart';
@@ -28,7 +28,7 @@ import 'models/models.dart';
 typedef UpdateTasks = List<FutureOr Function()>;
 
 class GlobalState {
-
+  final scannerPorts = <String, int>{};
   factory GlobalState() {
     _instance ??= GlobalState._internal();
     return _instance!;
@@ -273,9 +273,10 @@ class GlobalState {
     required InlineSpan message,
     String? confirmText,
     bool cancelable = true,
-  }) async => showCommonDialog<bool>(
-      child: Builder(
-        builder: (context) => CommonDialog(
+  }) async =>
+      showCommonDialog<bool>(
+        child: Builder(
+          builder: (context) => CommonDialog(
             title: title ?? appLocalizations.tip,
             actions: [
               if (cancelable)
@@ -308,21 +309,22 @@ class GlobalState {
               ),
             ),
           ),
-      ),
-    );
+        ),
+      );
 
   Future<T?> showCommonDialog<T>({
     required Widget child,
     bool dismissible = true,
-  }) async => showModal<T>(
-      context: navigatorKey.currentState!.context,
-      configuration: FadeScaleTransitionConfiguration(
-        barrierColor: Colors.black38,
-        barrierDismissible: dismissible,
-      ),
-      builder: (_) => child,
-      filter: commonFilter,
-    );
+  }) async =>
+      showModal<T>(
+        context: navigatorKey.currentState!.context,
+        configuration: FadeScaleTransitionConfiguration(
+          barrierColor: Colors.black38,
+          barrierDismissible: dismissible,
+        ),
+        builder: (_) => child,
+        filter: commonFilter,
+      );
 
   Future<T?> safeRun<T>(
     FutureOr<T> Function() futureFunction, {
@@ -394,12 +396,20 @@ class GlobalState {
     final clashConfig = await patchRawConfig(
       patchConfig: pathConfig,
     );
-    lastRuntimeConfig = clashConfig;
     final params = SetupParams(
       config: clashConfig,
       selectedMap: routingSelections(
         clashConfig,
-        config.currentProfile?.selectedMap ?? {},
+        {
+          ...config.currentProfile?.selectedMap ?? {},
+          if (vpnSlots.enabled)
+            for (final entry in {
+              ...config.profiles.getProfile(vpnSlots.profileId)?.selectedMap ??
+                  {},
+              ...vpnSlots.selectedMap,
+            }.entries)
+              reserveName(entry.key): reserveName(entry.value),
+        },
         sites: siteRules.rules,
       ),
       testUrl: config.appSetting.testUrl,
@@ -407,7 +417,8 @@ class GlobalState {
     return params;
   }
 
-  Future<ClashConfig> syncNetworkSettingsFromProvider(ClashConfig patchConfig) async {
+  Future<ClashConfig> syncNetworkSettingsFromProvider(
+      ClashConfig patchConfig) async {
     if (config.appSetting.overrideNetworkSettings) {
       return patchConfig; // User wants to override, keep current settings
     }
@@ -423,16 +434,21 @@ class GlobalState {
       final rawConfig = await handleEvaluate(configMap);
 
       final providerIpv6 = rawConfig['ipv6'] as bool? ?? patchConfig.ipv6;
-      final providerAllowLan = rawConfig['allow-lan'] as bool? ?? patchConfig.allowLan;
-      final providerMixedPort = rawConfig['mixed-port'] as int? ?? patchConfig.mixedPort;
-      final providerFindProcessModeStr = rawConfig['find-process-mode'] as String?;
-      final providerFindProcessMode = providerFindProcessModeStr != null 
+      final providerAllowLan =
+          rawConfig['allow-lan'] as bool? ?? patchConfig.allowLan;
+      final providerMixedPort =
+          rawConfig['mixed-port'] as int? ?? patchConfig.mixedPort;
+      final providerFindProcessModeStr =
+          rawConfig['find-process-mode'] as String?;
+      final providerFindProcessMode = providerFindProcessModeStr != null
           ? FindProcessMode.values.firstWhere(
-              (e) => e.name.toLowerCase() == providerFindProcessModeStr.toLowerCase(),
+              (e) =>
+                  e.name.toLowerCase() ==
+                  providerFindProcessModeStr.toLowerCase(),
               orElse: () => patchConfig.findProcessMode,
             )
           : patchConfig.findProcessMode;
-      
+
       final providerTunStackStr = rawConfig['tun']?['stack'] as String?;
       final providerTunStack = providerTunStackStr != null
           ? TunStack.values.firstWhere(
@@ -441,12 +457,15 @@ class GlobalState {
             )
           : patchConfig.tun.stack;
 
-      return patchConfig.copyWith(
-        ipv6: providerIpv6,
-        allowLan: providerAllowLan,
-        mixedPort: providerMixedPort,
-        findProcessMode: providerFindProcessMode,
-      ).copyWith.tun(stack: providerTunStack);
+      return patchConfig
+          .copyWith(
+            ipv6: providerIpv6,
+            allowLan: providerAllowLan,
+            mixedPort: providerMixedPort,
+            findProcessMode: providerFindProcessMode,
+          )
+          .copyWith
+          .tun(stack: providerTunStack);
     } catch (e) {
       commonPrint.log("Error syncing network settings from provider: $e");
       return patchConfig;
@@ -463,7 +482,31 @@ class GlobalState {
     final profileId = profile.id;
     final configMap = await getProfileConfig(profileId);
     final rawConfig = await handleEvaluate(configMap);
-    
+
+    if (vpnSlots.enabled) {
+      final reserve = config.profiles.getProfile(vpnSlots.profileId);
+      if (reserve == null)
+        throw StateError(
+            'Резервный профиль удалён. Выберите профиль RESERV или выключите резерв.');
+      final reserveRaw =
+          await handleEvaluate(await getProfileConfig(reserve.id));
+      final mainTarget =
+          vpnTargetFor(rawConfig, rawConfig['rules'] as List? ?? []);
+      final reserveTarget =
+          vpnTargetFor(reserveRaw, reserveRaw['rules'] as List? ?? []);
+      if (mainTarget == null || reserveTarget == null)
+        throw StateError('В одном из профилей нет VPN-выхода');
+      for (final entry
+          in (reserveRaw['proxy-providers'] as Map? ?? {}).entries) {
+        final provider = entry.value as Map;
+        if (provider['type'] == 'http' && provider['url'] is String) {
+          provider['path'] = await appPath.getProvidersFilePath(
+              reserve.id, 'proxies', provider['url'] as String);
+        }
+      }
+      mergeReserveConfig(rawConfig, reserveRaw, mainTarget, reserveTarget);
+    }
+
     final realPatchConfig = patchConfig.copyWith(
       tun: patchConfig.tun.getRealTun(config.networkProps.routeMode),
     );
@@ -516,9 +559,10 @@ class GlobalState {
     // here — users who set external-controller in their profile mean it.
     final providerExternalController =
         (rawConfig["external-controller"] as String?)?.trim() ?? "";
-    final effectiveExternalControllerValue = providerExternalController.isNotEmpty
-        ? providerExternalController
-        : realPatchConfig.externalController.value;
+    final effectiveExternalControllerValue =
+        providerExternalController.isNotEmpty
+            ? providerExternalController
+            : realPatchConfig.externalController.value;
     rawConfig["external-controller"] = effectiveExternalControllerValue;
     effectiveExternalController.value = effectiveExternalControllerValue;
     effectiveSecret.value = (rawConfig["secret"] as String?)?.trim() ?? "";
@@ -533,7 +577,8 @@ class GlobalState {
     rawConfig["external-ui"] = uiDir;
     effectiveExternalUi.value = uiDir;
     rawConfig["interface-name"] = "";
-    if (rawConfig["external-ui-url"] == null || rawConfig["external-ui-url"] == "") {
+    if (rawConfig["external-ui-url"] == null ||
+        rawConfig["external-ui-url"] == "") {
       rawConfig["external-ui-url"] = "";
     }
     // These follow the same overrideNetworkSettings gate as other fields:
@@ -544,7 +589,8 @@ class GlobalState {
     final profileTcpConcurrent = rawConfig["tcp-concurrent"] as bool?;
     final profileUnifiedDelay = rawConfig["unified-delay"] as bool?;
     final profileLogLevel = rawConfig["log-level"] as String?;
-    final profileKeepAlive = (rawConfig["keep-alive-interval"] as num?)?.toInt();
+    final profileKeepAlive =
+        (rawConfig["keep-alive-interval"] as num?)?.toInt();
     final isOverride = config.appSetting.overrideNetworkSettings;
     final effTcpConcurrent = isOverride
         ? realPatchConfig.tcpConcurrent
@@ -573,7 +619,7 @@ class GlobalState {
     rawConfig["redir-port"] = realPatchConfig.redirPort;
     rawConfig["tproxy-port"] = realPatchConfig.tproxyPort;
     rawConfig["mode"] = realPatchConfig.mode.name;
-    
+
     // Set network settings: use patchConfig if overriding, otherwise keep provider values
     if (config.appSetting.overrideNetworkSettings) {
       // User wants to override - use values from UI (always write)
@@ -605,20 +651,22 @@ class GlobalState {
     // that should not be overridable from the app side. No-op on other
     // platforms — desktop TUN gating is handled separately.
     if (Platform.isAndroid) {
-      final secureHeader =
-          profile.providerHeaders['flclashx-androidsecure']?.trim().toLowerCase();
+      final secureHeader = profile.providerHeaders['flclashx-androidsecure']
+          ?.trim()
+          .toLowerCase();
       if (secureHeader == 'true') {
         rawConfig["mixed-port"] = 0;
       }
     }
-    
+
     if (rawConfig["tun"] == null) {
       rawConfig["tun"] = {};
     }
-    rawConfig["tun"]["enable"] = Platform.isAndroid ? true : realPatchConfig.tun.enable;
+    rawConfig["tun"]["enable"] =
+        Platform.isAndroid ? true : realPatchConfig.tun.enable;
     rawConfig["tun"]["device"] = realPatchConfig.tun.device;
     rawConfig["tun"]["dns-hijack"] = realPatchConfig.tun.dnsHijack;
-    
+
     // Set TUN stack
     if (config.appSetting.overrideNetworkSettings) {
       // User wants to override - use value from UI (always write)
@@ -630,7 +678,7 @@ class GlobalState {
         rawConfig["tun"]["stack"] = realPatchConfig.tun.stack.name;
       }
     }
-    
+
     rawConfig["tun"]["route-address"] = realPatchConfig.tun.routeAddress;
     rawConfig["tun"]["auto-route"] = realPatchConfig.tun.autoRoute;
     rawConfig["geodata-loader"] = realPatchConfig.geodataLoader.name;
@@ -653,6 +701,7 @@ class GlobalState {
           continue;
         }
         if (proxyProvider["url"] != null) {
+          if ('$key'.startsWith(reservePrefix)) continue;
           proxyProvider["path"] = await appPath.getProvidersFilePath(
             profile.id,
             "proxies",
@@ -680,23 +729,26 @@ class GlobalState {
     }
 
     rawConfig["profile"]["store-selected"] = false;
-    
+
     final mergedGeoXUrl = <String, dynamic>{};
     final patchGeoX = realPatchConfig.geoXUrl.toJson();
     final profileGeoX = rawConfig["geox-url"];
-    
+
     mergedGeoXUrl['geoip'] = patchGeoX['geoip'];
     mergedGeoXUrl['mmdb'] = patchGeoX['mmdb'];
     mergedGeoXUrl['asn'] = patchGeoX['asn'];
     mergedGeoXUrl['geosite'] = patchGeoX['geosite'];
-    
+
     if (profileGeoX != null && profileGeoX is Map) {
-      if (profileGeoX['geoip'] != null) mergedGeoXUrl['geoip'] = profileGeoX['geoip'];
-      if (profileGeoX['mmdb'] != null) mergedGeoXUrl['mmdb'] = profileGeoX['mmdb'];
+      if (profileGeoX['geoip'] != null)
+        mergedGeoXUrl['geoip'] = profileGeoX['geoip'];
+      if (profileGeoX['mmdb'] != null)
+        mergedGeoXUrl['mmdb'] = profileGeoX['mmdb'];
       if (profileGeoX['asn'] != null) mergedGeoXUrl['asn'] = profileGeoX['asn'];
-      if (profileGeoX['geosite'] != null) mergedGeoXUrl['geosite'] = profileGeoX['geosite'];
+      if (profileGeoX['geosite'] != null)
+        mergedGeoXUrl['geosite'] = profileGeoX['geosite'];
     }
-    
+
     rawConfig["geox-url"] = mergedGeoXUrl;
     rawConfig["global-ua"] = realPatchConfig.globalUa;
     if (rawConfig["hosts"] == null) {
@@ -748,8 +800,23 @@ class GlobalState {
       zapretEnabled: zapretRunning,
       automatic: zapret.routingEnabled,
       manualRoutes: Platform.isMacOS ? zapret.manualRoutes : const {},
+      dependencies: siteDependencies,
     );
-    zapret.syncVpnServers(rawConfig);
+    if (Platform.isMacOS) {
+      final target = vpnTargetFor(rawConfig, rules);
+      if (target != null) {
+        for (final slot in ['main', 'reserve', 'direct']) {
+          if (!scannerPorts.containsKey(slot)) {
+            final socket =
+                await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+            scannerPorts[slot] = socket.port;
+            await socket.close();
+          }
+        }
+        addScannerListeners(rawConfig, scannerPorts, target);
+      }
+    }
+    await zapret.syncVpnServers(rawConfig);
     final siteRulesError = await zapret.syncSiteRules();
     if (siteRulesError != null) throw StateError(siteRulesError);
     rawConfig["rule"] = rules;
@@ -800,7 +867,6 @@ class GlobalState {
 final globalState = GlobalState();
 
 class DetectionState {
-
   factory DetectionState() {
     _instance ??= DetectionState._internal();
     return _instance!;

@@ -21,8 +21,14 @@ if [ -n "${OFFLINE:-}" ]; then
     export GOPROXY=off GOFLAGS=-mod=mod
 fi
 
+# Dart AOT embeds the generated plugin registrant's absolute file URI.
+ROOT=$PWD
+STAGE=$(mktemp -d /private/tmp/customvpn-build.XXXXXXXX)
+trap 'rm -rf "$STAGE"' EXIT
+rsync -a --exclude=Pods --exclude=ephemeral --exclude=.dart_tool --exclude=.build \
+    arb assets core lib macos plugins zapret pubspec.yaml pubspec.lock setup.dart build.yaml "$STAGE/"
+cd "$STAGE"
 printf 'CODE_SIGN_IDENTITY = -\nDEVELOPMENT_TEAM =\nARCHS = arm64\n' > macos/Runner/Configs/Local.xcconfig
-rm -rf build/macos
 
 flutter pub get ${OFFLINE:+--offline}
 dart setup.dart macos --arch arm64 --out core
@@ -41,15 +47,30 @@ make -C zapret/nfq clean mac CC="$(xcrun -f clang)" SDKROOT="$(xcrun --sdk macos
 ZAPRET_OUT="$APP/Contents/Resources/zapret/Payload"
 rm -rf "$ZAPRET_OUT"
 mkdir -p "$(dirname "$ZAPRET_OUT")"
-ditto zapret/payload "$ZAPRET_OUT"
+ditto --norsrc --noextattr zapret/payload "$ZAPRET_OUT"
 cp zapret/nfq/utunws "$ZAPRET_OUT/bin/utunws"
 CONTROL_OUT="$(pwd)/$ZAPRET_OUT/bin/zapret-control"
-(cd zapret/control && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o "$CONTROL_OUT" .)
+(cd zapret/control && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$CONTROL_OUT" .)
 codesign --force --sign - "$CONTROL_OUT"
 shasum -a 256 "$CONTROL_OUT" "$ZAPRET_OUT"/*.sh "$ZAPRET_OUT"/*.plist.in "$ZAPRET_OUT"/strategies/*.conf.in "$ZAPRET_OUT"/bin/utunws "$ZAPRET_OUT"/bin/*.bin | awk '{print $1}' | shasum -a 256 | awk '{print $1}' > "$ZAPRET_OUT/CONTROL_VERSION"
 chmod 755 "$ZAPRET_OUT"/*.sh "$ZAPRET_OUT/bin/utunws"
 codesign --force --sign - "$ZAPRET_OUT/bin/utunws"
+# Xcode can add a per-user Metal toolchain search path and debug symbols.
+RUNNER="$APP/Contents/MacOS/CustomVPN"
+xcrun otool -l "$RUNNER" | sed -n 's/^ *path \(\/Users\/.*\/Metal.xctoolchain\/.*\) (offset .*$/\1/p' |
+    while IFS= read -r path; do xcrun install_name_tool -delete_rpath "$path" "$RUNNER"; done
+xcrun strip -S "$RUNNER"
+find "$APP/Contents/Frameworks" "$APP/Contents/Library" -type f -perm -100 -exec sh -ec '
+    for f do
+        case $(file -b "$f") in Mach-O*) xcrun strip -S "$f" ;; esac
+    done
+' sh {} +
 codesign --force --deep --sign - "$APP"
 codesign --force --sign - --entitlements macos/Runner/Release.entitlements "$APP"
 codesign --verify --deep --strict "$APP"
-echo "built: $(pwd)/$APP"
+sh "$ROOT/check-bundle-paths.sh" "$APP"
+mkdir -p "$ROOT/$(dirname "$APP")"
+rsync -a --delete "$APP/" "$ROOT/$APP/"
+codesign --verify --deep --strict "$ROOT/$APP"
+sh "$ROOT/check-bundle-paths.sh" "$ROOT/$APP"
+echo "built: $ROOT/$APP"

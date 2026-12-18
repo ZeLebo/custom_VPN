@@ -8,17 +8,23 @@ struct NativeMenuState: Decodable {
     let page: String
     let vpnRunning, vpnBusy: Bool
     let elapsed: String
+    let connectionStartedAt: TimeInterval?
     let zapretAvailable, zapretKnown, zapretRunning, zapretBusy: Bool
     let mode: String
     let systemProxy, tun, automatic, rulesBusy, routeBusy, nodeBusy, checking, testing: Bool
+    let pingingSlot: String?
     let progress, strategy, strategyTitle, ipset: String
     let strategies: [MenuOption]
+    let zapretMaintenance: Bool?
     let scores: [MenuScore]
     let best: [String]
     let checks: [MenuCheck]
     let currentProfileId: String?
     let profiles: [MenuProfile]
     let groups: [MenuGroup]
+    let vpnSlots: [MenuVpnSlot]?
+    let reserveEnabled: Bool?
+    let siteRouteOptions, appRouteOptions: [MenuOption]?
     let routes: [MenuServiceRoute]
     let sites, apps: [MenuRule]
     let onlyListed: Bool
@@ -28,20 +34,41 @@ struct NativeMenuState: Decodable {
     let autoLaunch: Bool
     let startPage: String
     let application: [String: Bool]
+    let applicationOptions: Set<String>?
     let locale: String?
     let locales, tools: [MenuOption]
 
     var currentProfile: MenuProfile? { profiles.first { $0.id == currentProfileId } }
     var currentServer: MenuServer? { groups.flatMap(\.servers).first { $0.selected } }
+
+    func rulesForDisplay(site: Bool) -> [MenuRule] {
+        (site ? sites : apps).sorted { $0.displayOrder < $1.displayOrder }
+    }
+
+    func routeOptions(site: Bool) -> [MenuOption] {
+        if let options = site ? siteRouteOptions : appRouteOptions { return options }
+        var options = [MenuOption(id: "direct", name: "DIRECT"), MenuOption(id: "vpn", name: "VPN (MAIN)")]
+        if site { options.append(MenuOption(id: "zapret", name: "Zapret + MAIN")) }
+        options.append(MenuOption(id: "block", name: "BLOCK"))
+        return options
+    }
+
     static func decode(_ value: Any) throws -> Self {
         let data = try JSONSerialization.data(withJSONObject: value)
         let state = try JSONDecoder().decode(Self.self, from: data)
         guard state.protocolVersion == 1 else { throw MenuContractError.version }
-        guard Set(state.application.keys) == ["autoRun", "silentLaunch", "autoCheckUpdate", "overrideProviderSettings", "closeConnections", "minimizeOnExit", "openLogs", "isAnimateToPage", "zashboardInApp"] else { throw MenuContractError.settings }
+        let required: Set<String> = ["autoRun", "silentLaunch", "autoCheckUpdate", "overrideProviderSettings", "closeConnections", "minimizeOnExit", "openLogs", "isAnimateToPage", "zashboardInApp"]
+        guard required.isSubset(of: state.application.keys) else { throw MenuContractError.settings }
         return state
     }
 }
 struct MenuOption: Decodable, Identifiable { let id, name: String }
+struct MenuVpnSlot: Decodable, Identifiable {
+    let id, name: String
+    let enabled: Bool
+    let profileId, server: String?
+    let groups: [MenuGroup]
+}
 struct MenuScore: Decodable { let name, score: String }
 struct MenuCheck: Decodable { let name, result: String }
 struct MenuProfile: Decodable, Identifiable {
@@ -59,16 +86,33 @@ struct MenuGroup: Decodable, Identifiable {
 }
 struct MenuServer: Decodable {
     let name, type: String
+    let label: String?
     let selected: Bool
     let delay: Int?
+    let selectable: Bool?
+    let activeServer: String?
 }
 struct MenuServiceRoute: Decodable { let name: String; let paths: [MenuPath] }
 struct MenuPath: Decodable, Identifiable {
     let id, name: String
     let available, selected, selectable: Bool
     let result: String
+    let activeSlot: String?
 }
-struct MenuRule: Decodable, Identifiable { let id, name, route, target: String }
+struct MenuRule: Decodable, Identifiable {
+    let id, name, route, target: String
+    fileprivate var displayOrder: Int {
+        switch route {
+        case "best": return 0
+        case "vpn": return 1
+        case "reserve": return 2
+        case "direct": return 3
+        case "zapret": return 4
+        case "block": return 5
+        default: return 6
+        }
+    }
+}
 struct MenuRuntimeRule: Decodable { let name, type, target: String }
 enum MenuContractError: LocalizedError {
     case version
@@ -106,12 +150,12 @@ final class NativeMenuModel: ObservableObject {
         guard incoming.revision >= revision else { return }
         revision = incoming.revision
         state = incoming
-        onPresentation?(incoming.initialized && !incoming.legacyVisible)
+        onPresentation?(!incoming.legacyVisible)
     }
     func legacy(_ value: [String: Any]) {
         guard let next = value["revision"] as? Int, let visible = value["visible"] as? Bool, next >= revision else { return }
         revision = next
-        onPresentation?(state?.initialized == true && !visible)
+        onPresentation?(!visible)
     }
     func refresh(opened: Bool = false) {
         transport?(opened ? "opened" : "state", nil) { [weak self] result in

@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 
 struct NativeMenuView: View {
+    @State var expandedVpnSlots: Set<String> = []
     @ObservedObject var model: NativeMenuModel
     var width: CGFloat = 375
     @State var detail = ""
@@ -16,7 +17,7 @@ struct NativeMenuView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let state = model.state {
+            if let state = model.state, state.initialized {
                 navigation(state)
                 if detail == "appPicker" {
                     NativeAppPicker(model: model, cancel: { returnToApps = true; detail = "" }, manual: { returnToApps = true; edit(nil, site: false) }).padding(12)
@@ -50,7 +51,7 @@ struct NativeMenuView: View {
             } else {
                 Spacer()
                 ProgressView()
-                Text("Подключение к контроллеру…").font(.system(size: 12)).foregroundStyle(.secondary).padding(.top, 10)
+                Text("Запуск CustomVPN…").font(.system(size: 12)).foregroundStyle(.secondary).padding(.top, 10)
                 Spacer()
             }
             if let message = model.message {
@@ -88,7 +89,13 @@ struct NativeMenuView: View {
     }
     private func small(_ text: String) -> some View { Text(text).font(.system(size: 11)).foregroundStyle(.secondary) }
     private func iconButton(_ symbol: String, _ title: String, disabled: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Image(systemName: symbol).frame(width: 17, height: 17) }.buttonStyle(.bordered).controlSize(.small).disabled(disabled).help(title).accessibilityLabel(title)
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .medium))
+                .frame(width: 29, height: 23)
+                .background(Color.primary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(disabled).help(title).accessibilityLabel(title)
     }
     private func toggle(_ title: String, value: Bool, action: String, disabled: Bool = false) -> some View {
         Toggle(title, isOn: Binding(get: { value }, set: { model.send(action, value: $0) }))
@@ -113,7 +120,13 @@ struct NativeMenuView: View {
     private func home(_ s: NativeMenuState) -> some View {
         Group {
             HStack(spacing: 8) {
-                servicePad("VPN", symbol: "globe", on: s.vpnRunning, status: s.vpnBusy ? "Применяю…" : s.vpnRunning ? "Включён" : "Выключен", subtitle: s.vpnRunning ? [s.elapsed, s.currentServer?.name].compactMap { $0 }.joined(separator: " · ") : "Соединение остановлено", disabled: s.vpnBusy || s.currentProfile == nil, action: "vpn")
+                if s.vpnRunning, let start = s.connectionStartedAt {
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        vpnPad(s, elapsed: Self.connectionTime(since: start))
+                    }
+                } else {
+                    vpnPad(s, elapsed: s.elapsed)
+                }
                 servicePad("Zapret", symbol: "shield.lefthalf.filled", on: s.zapretRunning, status: !s.zapretAvailable ? "Не установлен" : !s.zapretKnown ? "Проверяю…" : s.zapretBusy ? "Применяю…" : s.zapretRunning ? "Включён" : "Выключен", subtitle: s.strategyTitle, disabled: !s.zapretAvailable || !s.zapretKnown || s.zapretBusy || s.testing, action: "zapret")
             }
             profile(s)
@@ -125,6 +138,17 @@ struct NativeMenuView: View {
             }.padding(10).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
             routeControls(s)
         }
+    }
+    private func vpnPad(_ s: NativeMenuState, elapsed: String) -> some View {
+        let subtitle = [elapsed, s.currentServer?.activeServer ?? s.currentServer?.name ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        return servicePad("VPN", symbol: "globe", on: s.vpnRunning, status: s.vpnBusy ? "Применяю…" : s.vpnRunning ? "Включён" : "Выключен",
+                          subtitle: s.vpnRunning ? subtitle : "Соединение остановлено", disabled: s.vpnBusy || s.currentProfile == nil, action: "vpn")
+    }
+
+    private static func connectionTime(since start: TimeInterval) -> String {
+        let seconds = Int(max(0, ProcessInfo.processInfo.systemUptime - start))
+        let clock = String(format: "%02d:%02d:%02d", (seconds / 3_600) % 24, (seconds / 60) % 60, seconds % 60)
+        return seconds >= 86_400 ? "\(seconds / 86_400)d \(clock)" : clock
     }
     private func servicePad(_ title: String, symbol: String, on: Bool, status: String, subtitle: String, disabled: Bool, action: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -169,7 +193,14 @@ struct NativeMenuView: View {
                 }.padding(.bottom, 10)
                 profileUsage(p)
             } else {
-                Button { model.send("addProfile") } label: { Label("Добавить профиль", systemImage: "plus") }.buttonStyle(.bordered)
+                HStack {
+                    if s.tools.contains(where: { $0.id == "copyInstalled" }) {
+                        Button(width <= 320 ? "Скопировать" : "Скопировать профили") { model.send("tool", value: "copyInstalled") }
+                            .buttonStyle(.borderedProminent).disabled(model.busy.contains("tool"))
+                            .help("Скопировать профили и правила установленного CustomVPN")
+                    }
+                    Button { model.send("addProfile") } label: { Label("Добавить профиль", systemImage: "plus") }.buttonStyle(.bordered)
+                }
             }
         }
     }
@@ -193,7 +224,11 @@ struct NativeMenuView: View {
                 VStack(alignment: .leading, spacing: 3) { Text("Автовыбор").font(.system(size: 12, weight: .semibold)); small("Zapret → VPN") }
                 Spacer(minLength: 3)
                 toggle("Автовыбор", value: s.automatic, action: "automatic", disabled: s.rulesBusy)
-                iconButton(s.routeBusy ? "xmark" : "waveform.path.ecg", s.routeBusy ? "Отменить проверку путей" : "Проверить пути", disabled: s.testing || s.rulesBusy) { model.send("pingRoutes") }
+                if model.busy.contains("pingRoutes") {
+                    ProgressView().controlSize(.small).frame(width: 29, height: 23).accessibilityLabel("Проверяю пути")
+                } else {
+                    iconButton(s.routeBusy ? "xmark" : "waveform.path.ecg", s.routeBusy ? "Отменить проверку путей" : "Проверить пути", disabled: s.testing || s.rulesBusy) { model.send("pingRoutes") }
+                }
             }
             ForEach(s.routes, id: \.name) { route in
                 HStack(spacing: 4) {
@@ -202,7 +237,11 @@ struct NativeMenuView: View {
                     ForEach(route.paths) { path in
                         Button { model.send("route", value: path.id, fields: ["service": route.name]) } label: {
                             HStack(spacing: 2) {
-                                Text(path.name).font(.system(size: 10)); Spacer(minLength: 0)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(path.name).font(.system(size: 10)).lineLimit(1).minimumScaleFactor(0.75)
+                                    if let slot = path.activeSlot { Text(slot).font(.system(size: 8)).foregroundStyle(.secondary) }
+                                }
+                                Spacer(minLength: 0)
                                 Text(path.result).font(.system(size: 9)).monospacedDigit().foregroundStyle(.secondary)
                             }.padding(.horizontal, 5).frame(maxWidth: .infinity).frame(height: 31)
                                 .contentShape(Rectangle())
@@ -210,7 +249,8 @@ struct NativeMenuView: View {
                                 .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(path.selected ? accent : Color(nsColor: .separatorColor), lineWidth: path.selected ? 1.5 : 0.7) }
                                 .opacity(path.available ? 1 : 0.4)
                         }.buttonStyle(.plain).disabled(!path.selectable || model.busy.contains("route"))
-                            .accessibilityLabel("\(route.name): \(path.name), \(path.result)").accessibilityAddTraits(path.selected ? .isSelected : [])
+                            .accessibilityLabel(([route.name, path.name, path.activeSlot, path.result].compactMap { $0 }).joined(separator: ", "))
+                            .accessibilityAddTraits(path.selected ? .isSelected : [])
                     }
                 }
             }
@@ -224,32 +264,89 @@ struct NativeMenuView: View {
     }
     private func vpn(_ s: NativeMenuState) -> some View {
         Group {
-            row("VPN") { small(s.vpnBusy ? "Применяю…" : s.vpnRunning ? s.elapsed : "Выключен"); toggle("VPN", value: s.vpnRunning, action: "vpn", disabled: s.vpnBusy || s.currentProfile == nil) }
-            profile(s)
-            if s.groups.isEmpty { small("В выбранном профиле нет серверов.") }
-            ForEach(s.groups) { g in
-                VStack(spacing: 7) {
-                    heading(s.groups.count == 1 ? "Серверы" : g.id) {
-                        Button(s.nodeBusy ? "Проверяю…" : "Пинг всех") { model.send("pingNodes") }.controlSize(.small).disabled(s.nodeBusy)
+            let slots = s.vpnSlots ?? [MenuVpnSlot(id: "main", name: "MAIN", enabled: s.vpnRunning, profileId: s.currentProfileId, server: s.currentServer?.name, groups: s.groups)]
+            ForEach(slots) { slot in
+              VStack(alignment: .leading, spacing: 10) {
+                row(slot.name) {
+                    if s.pingingSlot == slot.id && !expandedVpnSlots.contains(slot.id) {
+                        ProgressView().controlSize(.small)
+                        small("Проверяю пинг…")
+                    } else {
+                        small(slot.id == "main" ? (s.vpnBusy && !s.nodeBusy ? "Применяю…" : s.vpnRunning ? s.elapsed : "Выключен") : slot.enabled ? (s.vpnRunning ? "Включён" : "Ожидает MAIN") : "Выключен")
                     }
-                    ForEach(Array(g.servers.enumerated()), id: \.offset) { _, node in
-                        Button { model.send("server", value: node.name, fields: ["group": g.id]) } label: {
-                            HStack(spacing: 8) {
-                                VStack(alignment: .leading, spacing: 3) { Text(node.name).font(.system(size: 13)).lineLimit(1); small(node.type) }
-                                Spacer(minLength: 3)
-                                Text(s.nodeBusy || node.delay == nil || node.delay == 0 ? "…" : node.delay! < 0 ? "Тайм-аут" : "\(node.delay!) мс")
-                                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(node.delay.map { $0 < 0 } == true ? MenuPalette.adaptive(0x955216, 0xefba7b) : MenuPalette.adaptive(0x26743b, 0x91d6a2))
-                                if node.selected { Image(systemName: "checkmark").font(.system(size: 10)).foregroundStyle(accent) }
-                            }.padding(9).frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
-                                .background(node.selected ? accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 9))
-                                .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(node.selected ? accent : .clear, lineWidth: 1.5) }
-                        }.buttonStyle(.plain).disabled(!g.selectable || model.busy.contains("server")).help(node.name).accessibilityAddTraits(node.selected ? .isSelected : [])
+                    toggle(slot.name, value: slot.enabled, action: slot.id == "main" ? "vpn" : "reserveEnabled", disabled: s.vpnBusy || s.rulesBusy || slot.profileId == nil)
+                }
+                Picker("Профиль \(slot.name)", selection: Binding(get: { slot.profileId ?? "" }, set: { model.send(slot.id == "main" ? "profile" : "reserveProfile", value: $0) })) {
+                    Text("Выберите профиль").tag("")
+                    ForEach(s.profiles) { Text($0.name).tag($0.id) }
+                }.controlSize(.small).disabled(s.vpnBusy || s.rulesBusy)
+                if let p = s.profiles.first(where: { $0.id == slot.profileId }) { profileUsage(p) }
+                if slot.id == "reserve" && !slot.enabled {
+                    small(slot.server.map { "Сервер: \($0.replacingOccurrences(of: "RESERV / ", with: ""))" } ?? "Выберите профиль и включите резерв.")
+                } else {
+                  DisclosureGroup(isExpanded: Binding(get: { expandedVpnSlots.contains(slot.id) }, set: { if $0 { expandedVpnSlots.insert(slot.id) } else { expandedVpnSlots.remove(slot.id) } })) {
+                    vpnServers(s, slot: slot)
+                  } label: { Text(slot.server.map { $0.replacingOccurrences(of: "RESERV / ", with: "") } ?? "Серверы").font(.system(size: 12)).lineLimit(1) }
+                }
+              }.padding(11).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1) }
+            }
+        }
+    }
+    private func vpnServers(_ s: NativeMenuState, slot: MenuVpnSlot) -> some View {
+        Group {
+            if slot.groups.isEmpty { small("В выбранном профиле нет серверов.") }
+            ForEach(slot.groups) { g in
+                let checking = s.pingingSlot == slot.id
+                let current = checking ? g.servers.firstIndex { $0.delay == nil } : nil
+                VStack(spacing: 7) {
+                    heading("Серверы") {
+                        if checking || (s.nodeBusy && s.pingingSlot == nil) {
+                            ProgressView().controlSize(.small).accessibilityLabel("Проверяю пинг")
+                            if let current, g.servers.count > 1 {
+                                Text("Проверяю \(current + 1) из \(g.servers.count)").font(.system(size: 11)).monospacedDigit()
+                            } else {
+                                small("Проверяю…")
+                            }
+                        } else {
+                            Button("Пинг всех") { model.send("pingNodes", fields: ["slot": slot.id]) }
+                                .controlSize(.small).disabled(s.nodeBusy || s.vpnBusy)
+                        }
+                    }.frame(minHeight: 20)
+                    ForEach(Array(g.servers.enumerated()), id: \.offset) { index, node in
+                        let label = vpnServerLabel(node, checking: index == current)
+                        if s.nodeBusy {
+                            label
+                        } else {
+                            Button { model.send("server", value: node.name, fields: ["group": g.id, "slot": slot.id]) } label: { label }
+                                .buttonStyle(.plain).disabled(!(node.selectable ?? g.selectable) || model.busy.contains("server"))
+                                .help([node.name, node.activeServer].compactMap { $0 }.joined(separator: " · "))
+                                .accessibilityAddTraits(node.selected ? .isSelected : [])
+                        }
                     }
                 }
             }
         }
     }
+
+    private func vpnServerLabel(_ node: MenuServer, checking: Bool) -> some View {
+        HStack(spacing: 8) {
+            Text(node.label ?? node.name).font(.system(size: 13)).lineLimit(1)
+            if let server = node.activeServer { small("· \(server)").lineLimit(1) }
+            Spacer(minLength: 3)
+            if checking {
+                Text("Пинг…").font(.system(size: 11)).foregroundStyle(accent)
+            } else if let delay = node.delay, delay != 0 {
+                Text(delay < 0 ? "Тайм-аут" : "\(delay) мс").font(.system(size: 11)).monospacedDigit()
+                    .foregroundStyle(delay < 0 ? MenuPalette.adaptive(0x955216, 0xefba7b) : MenuPalette.adaptive(0x26743b, 0x91d6a2))
+            }
+            if node.selected { Image(systemName: "checkmark").font(.system(size: 10)).foregroundStyle(accent) }
+        }.padding(.horizontal, 9).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+            .background(node.selected ? accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 9))
+            .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(node.selected ? accent : .clear, lineWidth: 1.5) }
+    }
+
     private func zapret(_ s: NativeMenuState) -> some View {
         Group {
             row("Zapret") { small(!s.zapretAvailable ? "Не установлен" : !s.zapretKnown ? "Проверяю…" : s.zapretRunning ? "Включён" : "Выключен"); toggle("Zapret", value: s.zapretRunning, action: "zapret", disabled: !s.zapretAvailable || !s.zapretKnown || s.zapretBusy || s.testing) }
@@ -265,7 +362,7 @@ struct NativeMenuView: View {
                 heading("Списки доменов и IP") { Button("Открыть") { model.send("openLists") }.controlSize(.small) }
                 HStack {
                     Button("Применить списки") { model.send("applyLists") }
-                    Button("Обновить стратегии") { model.send("updateStrategies") }
+                    if s.zapretMaintenance != false { Button("Обновить стратегии") { model.send("updateStrategies") } }
                 }.buttonStyle(.bordered).controlSize(.small).disabled(s.zapretBusy || s.testing)
             }
             VStack(alignment: .leading, spacing: 10) {
@@ -278,9 +375,13 @@ struct NativeMenuView: View {
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                Button(s.checking ? "Отменить проверку" : "Проверить подключения") { model.send("checkConnections") }.buttonStyle(.bordered).disabled(s.testing || s.zapretBusy)
+                if model.busy.contains("checkConnections") {
+                    HStack { ProgressView().controlSize(.small); small("Проверяю подключения…") }
+                } else {
+                    Button(s.checking ? "Отменить проверку" : "Проверить подключения") { model.send("checkConnections") }.buttonStyle(.bordered).disabled(s.testing || s.zapretBusy)
+                }
             }
-            VStack(alignment: .leading, spacing: 10) {
+            if s.zapretMaintenance != false { VStack(alignment: .leading, spacing: 10) {
                 heading("Стратегии") { EmptyView() }
                 if s.testing { small(s.progress.isEmpty ? "Проверяю стратегии…" : s.progress); ProgressView().controlSize(.small) }
                 Button(s.testing ? "Отменить проверку" : "Проверить все стратегии") { model.send("testStrategies") }.buttonStyle(.borderedProminent).disabled(s.checking || (s.zapretBusy && !s.testing))
@@ -292,7 +393,7 @@ struct NativeMenuView: View {
                         }
                     }
                 }
-            }
+            } }
         }
     }
     private func routing(_ s: NativeMenuState) -> some View {
@@ -325,15 +426,24 @@ struct NativeMenuView: View {
             }
             group {
                 if !site { row("Только эти приложения через VPN") { toggle("Только эти приложения через VPN", value: s.onlyListed, action: "onlyListed", disabled: s.rulesBusy) }.font(.system(size: 11)); Divider() }
-                let rules = site ? s.sites : s.apps
+                let rules = s.rulesForDisplay(site: site)
                 ForEach(Array(rules.enumerated()), id: \.element.id) { index, rule in
                     HStack(spacing: 5) {
                         Button { edit(rule, site: site) } label: {
-                            HStack(spacing: 5) {
-                                Text(rule.name).font(.system(size: 11)).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                                small(rule.target).font(.system(size: 10))
-                            }.frame(maxWidth: .infinity, minHeight: 36).contentShape(Rectangle())
+                            Text(rule.name).font(.system(size: 11)).lineLimit(2)
+                                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                                .contentShape(Rectangle())
                         }.buttonStyle(.plain).help(rule.id)
+                        routePicker(s, site: site, selection: Binding(
+                            get: { rule.route },
+                            set: { route in
+                                guard route != rule.route else { return }
+                                model.send(site ? "saveSite" : "saveApp", value: route,
+                                           fields: ["name": rule.id, "previous": rule.id])
+                            }
+                        ))
+                        .labelsHidden().frame(width: 118)
+                        .accessibilityLabel("Маршрут для \(rule.name)")
                         Button { model.send(site ? "deleteSite" : "deleteApp", value: rule.id) } label: { Image(systemName: "trash").frame(width: 24, height: 24).contentShape(Rectangle()) }.buttonStyle(.plain).foregroundStyle(.secondary).help("Удалить \(rule.name)").accessibilityLabel("Удалить \(rule.name)")
                     }.frame(minHeight: 36).disabled(s.rulesBusy)
                     if index < rules.count - 1 { Divider() }
@@ -358,6 +468,17 @@ struct NativeMenuView: View {
             Button("Обновить список") { model.refresh() }.controlSize(.small)
         }
     }
+    private func routePicker(_ s: NativeMenuState, site: Bool, selection: Binding<String>) -> some View {
+        let options = s.routeOptions(site: site)
+        let current = selection.wrappedValue
+        return Picker("Маршрут", selection: selection) {
+            if !options.contains(where: { $0.id == current }) {
+                let name = current == "reserve" ? "VPN (RESERV)" : current == "best" ? "BEST VPN" : current
+                Text("\(name) · недоступен").tag(current).disabled(true)
+            }
+            ForEach(options) { Text($0.name).tag($0.id) }
+        }.controlSize(.small)
+    }
     private func ruleEditor(_ s: NativeMenuState) -> some View {
         Group {
             let site = detail == "site"
@@ -366,19 +487,23 @@ struct NativeMenuView: View {
                 Text(site ? "Домен или ссылка" : "Имя, путь или шаблон").font(.system(size: 11))
                 TextField(site ? "example.com" : "curl, codex*, /Applications/Example.app", text: $draftName).textFieldStyle(.roundedBorder).disabled(!site && previousRule != nil)
             }
-            Picker("Маршрут", selection: $draftRoute) {
-                Text("VPN").tag("vpn"); Text("Напрямую").tag("direct")
-                if site { Text("Zapret → VPN").tag("zapret") }
-                Text("Блок").tag("block")
-            }.controlSize(.small)
+            routePicker(s, site: site, selection: $draftRoute)
+            if draftRoute == "best" { small(site ? "Выбирает доступный VPN по странице сайта. Вход в аккаунт проверка не выполняет." : "Выбирает VPN по общей проверке сети. Для сервиса с ограничением по стране выберите RESERV.") }
             HStack {
                 Button("Отмена") { detail = "" }.buttonStyle(.bordered)
                 Spacer()
-                Button("Сохранить") {
+                Button {
                     var fields: [String: Any] = ["name": draftName]
                     if let previousRule { fields["previous"] = previousRule }
                     model.send(site ? "saveSite" : "saveApp", value: draftRoute, fields: fields) { saved in if saved { detail = "" } }
-                }.buttonStyle(.borderedProminent).disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || s.rulesBusy || model.busy.contains(site ? "saveSite" : "saveApp")).keyboardShortcut(.return, modifiers: [])
+                } label: {
+                    Text("Сохранить").font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary).padding(.horizontal, 12).frame(height: 24)
+                        .background(accent.opacity(0.25), in: RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || s.rulesBusy || model.busy.contains(site ? "saveSite" : "saveApp"))
+                    .keyboardShortcut(.return, modifiers: [])
             }
         }
     }
@@ -458,12 +583,14 @@ struct NativeMenuView: View {
         Group {
             back("Приложение", to: "advanced")
             group {
-                row("Язык редакторов") {
-                    Picker("Язык редакторов", selection: Binding(get: { s.locale ?? "" }, set: { model.send("locale", value: $0) })) {
-                        ForEach(s.locales) { Text($0.name).tag($0.id) }
-                    }.labelsHidden().controlSize(.small).frame(maxWidth: 150)
+                if !s.locales.isEmpty {
+                    row("Язык редакторов") {
+                        Picker("Язык редакторов", selection: Binding(get: { s.locale ?? "" }, set: { model.send("locale", value: $0) })) {
+                            ForEach(s.locales) { Text($0.name).tag($0.id) }
+                        }.labelsHidden().controlSize(.small).frame(maxWidth: 150)
+                    }
+                    Divider()
                 }
-                Divider()
                 appOption("Автозапуск VPN", key: "autoRun", s)
                 appOption("Запускать свёрнутым", key: "silentLaunch", s)
                 appOption("Проверять обновления", key: "autoCheckUpdate", s)
@@ -475,14 +602,19 @@ struct NativeMenuView: View {
                 appOption("Показывать журнал", key: "openLogs", s)
                 appOption("Анимация переходов", key: "isAnimateToPage", s)
                 appOption("zashboard в приложении", key: "zashboardInApp", s)
+                if s.application["sendDeviceHeaders"] != nil {
+                    appOption("Отправлять сведения об устройстве серверу подписки", key: "sendDeviceHeaders", s)
+                }
             }
         }
     }
-    private func appOption(_ title: String, key: String, _ s: NativeMenuState, disabled: Bool = false) -> some View {
-        row(title) {
-            Toggle(title, isOn: Binding(get: { s.application[key] == true }, set: { model.send("application", value: $0, fields: ["key": key]) }))
-                .labelsHidden().toggleStyle(.switch).controlSize(.mini).disabled(disabled || model.busy.contains("application")).accessibilityLabel(title)
-        }.font(.system(size: 11))
+    @ViewBuilder private func appOption(_ title: String, key: String, _ s: NativeMenuState, disabled: Bool = false) -> some View {
+        if s.applicationOptions?.contains(key) != false {
+            row(title) {
+                Toggle(title, isOn: Binding(get: { s.application[key] == true }, set: { model.send("application", value: $0, fields: ["key": key]) }))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.mini).disabled(disabled || model.busy.contains("application")).accessibilityLabel(title)
+            }.font(.system(size: 11))
+        }
     }
 }
 

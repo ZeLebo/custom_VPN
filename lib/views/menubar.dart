@@ -35,6 +35,22 @@ final menuProcessesProvider =
 final menuZapretProvider = Provider<Zapret>((ref) => zapret);
 final menuSitesProvider = Provider<SiteRules>((ref) => siteRules);
 final menuAppsProvider = Provider<AppRules>((ref) => appRules);
+final menuVpnSlotsProvider = Provider<VpnSlots>((ref) => vpnSlots);
+final menuDependenciesProvider =
+    Provider<SiteDependencies>((ref) => siteDependencies);
+final menuDependencyScannerProvider =
+    Provider<Future<Map<String, dynamic>> Function(String, int)>(
+        (ref) => (domain, port) async {
+              final result = await NativeMenuChannel.channel
+                  .invokeMapMethod<String, dynamic>('scanSite', {
+                'url': 'https://$domain/',
+                'proxyPort': port,
+                'proxyPassword': scannerPassword,
+              }).timeout(const Duration(seconds: 20));
+              if (result == null)
+                throw StateError('Сканер не вернул результат');
+              return result;
+            });
 final menuNodeTesterProvider =
     Provider<Future<void> Function(List<Proxy>, String?)>((ref) => delayTest);
 final menuGroupRefresherProvider = Provider<Future<void> Function()>(
@@ -86,6 +102,10 @@ class _MenubarViewState extends ConsumerState<_MenubarBody> {
   bool _applyingRules = false;
   bool _showAllRules = false;
   bool _profilesOpen = false;
+  String? _dependencyBusy;
+  String? _dependencyMessage;
+  Future<void> _dependencyQueue = Future<void>.value();
+  final _dependencyAttempts = <String, DateTime>{};
   bool _nativeStateScheduled = false;
   List<RunningProcess> _nativeProcesses = [];
   int _nativeProcessEpoch = 0;
@@ -212,6 +232,78 @@ class _MenubarViewState extends ConsumerState<_MenubarBody> {
     if (mounted) unawaited(context.showNotifier(message.toString()));
   }
 
+  void _queueDependencyScan(SiteRule rule) {
+    _dependencyAttempts[rule.domain] = DateTime.now();
+    _dependencyQueue = _dependencyQueue.then((_) async {
+      if (!mounted || rule.route == SiteRoute.block) return;
+      final current =
+          _sites.rules.where((r) => r.domain == rule.domain).firstOrNull;
+      if (current?.route != rule.route) return;
+      final runtime = globalState.lastRuntimeConfig;
+      final slot = switch (rule.route) {
+        SiteRoute.direct => 'direct',
+        SiteRoute.reserve => 'reserve',
+        SiteRoute.best => ref
+                    .read(groupsProvider)
+                    .getGroup('$bestVpn / ${rule.domain}')
+                    ?.realNow ==
+                reserveVpn
+            ? 'reserve'
+            : 'main',
+        _ => 'main',
+      };
+      final port = globalState.scannerPorts[slot];
+      if (!_vpnRunning || port == null) {
+        setState(
+            () => _dependencyMessage = 'Для сбора зависимостей включите VPN.');
+        return;
+      }
+      setState(() {
+        _dependencyBusy = rule.domain;
+        _dependencyMessage = null;
+      });
+      try {
+        Map<String, dynamic> result;
+        try {
+          result =
+              await ref.read(menuDependencyScannerProvider)(rule.domain, port);
+        } catch (_) {
+          if (rule.route != SiteRoute.best) rethrow;
+          final other =
+              globalState.scannerPorts[slot == 'reserve' ? 'main' : 'reserve'];
+          if (other == null) rethrow;
+          result =
+              await ref.read(menuDependencyScannerProvider)(rule.domain, other);
+        }
+        if (!mounted ||
+            !identical(runtime, globalState.lastRuntimeConfig) ||
+            !_sites.rules
+                .any((r) => r.domain == rule.domain && r.route == rule.route))
+          return;
+        final dependencies = ref.read(menuDependenciesProvider);
+        final hosts = List<String>.from(result['hosts'] as List? ?? []);
+        if (result['partial'] == true && hosts.isEmpty)
+          throw StateError('Не удалось получить зависимости');
+        dependencies.save(
+            rule.domain,
+            result['partial'] == true
+                ? [...dependencies.hosts(rule.domain), ...hosts]
+                : hosts,
+            healthUrl: result['url'] as String?);
+        await _applyRouting();
+        if (mounted)
+          setState(() => _dependencyMessage =
+              '${rule.domain}: найдено ${dependencies.hosts(rule.domain).length} зависимостей${result['partial'] == true ? ', обход неполный' : ''}.');
+      } catch (error) {
+        if (mounted)
+          setState(
+              () => _dependencyMessage = 'Зависимости ${rule.domain}: $error');
+      } finally {
+        if (mounted) setState(() => _dependencyBusy = null);
+      }
+    });
+  }
+
   Future<void> _applyRouting() async {
     if (!mounted || ref.read(currentProfileProvider) == null) return;
     await globalState.appController.applyProfile(silence: true);
@@ -309,18 +401,25 @@ class _MenubarViewState extends ConsumerState<_MenubarBody> {
     }
   }
 
+  Set<String> get _generatedVpnGroups => {
+        mainVpn,
+        reserveVpn,
+        bestVpn,
+        for (final service in zapretRoutes) service.group,
+        for (final site in _sites.rules)
+          if (site.route == SiteRoute.zapret) zapretGroupForDomain(site.domain),
+      };
+
   List<Group> get _vpnGroups {
-    final generated = {
-      for (final service in zapretRoutes) service.group,
-      for (final site in _sites.rules)
-        if (site.route == SiteRoute.zapret) zapretGroupForDomain(site.domain),
-    };
+    final generated = _generatedVpnGroups;
     final global = ref.read(patchClashConfigProvider).mode == Mode.global;
     return ref
         .read(groupsProvider)
         .where((group) =>
             (global ? group.name == 'GLOBAL' : group.name != 'GLOBAL') &&
             !generated.contains(group.name) &&
+            !group.name.startsWith(reservePrefix) &&
+            !group.name.startsWith('$bestVpn / ') &&
             group.hidden != true)
         .toList();
   }
@@ -334,14 +433,37 @@ class _MenubarViewState extends ConsumerState<_MenubarBody> {
     return raw == null ? null : vpnTargetFor(raw, rules is List ? rules : []);
   }
 
+  String? _serviceVpnTarget(ZapretRoute service) {
+    final groups = globalState.lastRuntimeConfig?['proxy-groups'] as List? ?? [];
+    if (ref.read(patchClashConfigProvider).mode != Mode.global &&
+        groups.any((g) => g is Map && g['name'] == service.vpnGroup)) {
+      return service.vpnGroup;
+    }
+    return _vpnTarget;
+  }
+
+  String _serviceVpnLabel(ZapretRoute service) =>
+      _serviceVpnTarget(service) == service.vpnGroup ? bestVpn : 'VPN';
+
   Future<void> _pingNodes() async {
     if (!mounted || _nodePinging) return;
-    final groups = _vpnGroups;
-    if (groups.isEmpty) return;
+    final batches = <String?, List<Proxy>>{};
+    if (nativeMenu.attached) {
+      for (final row in [
+        ..._nativeServerRows().values,
+        ..._nativeServerRows(reserve: true).values
+      ]) {
+        (batches[row.group.testUrl] ??= []).add(row.proxy);
+      }
+    }
+    final tests = nativeMenu.attached
+        ? batches.entries.map((batch) => (batch.value, batch.key)).toList()
+        : _vpnGroups.map((group) => (group.all, group.testUrl)).toList();
+    if (tests.isEmpty) return;
     setState(() => _nodePinging = true);
     try {
-      await Future.wait(groups.map((group) =>
-          ref.read(menuNodeTesterProvider)(group.all, group.testUrl)));
+      await Future.wait(tests.map(
+          (batch) => ref.read(menuNodeTesterProvider)(batch.$1, batch.$2)));
     } catch (error) {
       _notify(error);
     } finally {
@@ -372,7 +494,10 @@ class _MenubarViewState extends ConsumerState<_MenubarBody> {
     });
     try {
       final result = await _zapret.checkPaths(
-        _vpnRunning ? _vpnTarget : null,
+        {
+          for (final service in zapretRoutes)
+            service.name: _vpnRunning ? _serviceVpnTarget(service) : null,
+        },
       );
       if (!mounted || epoch != _routeCheckEpoch) return;
       await ref.read(menuGroupRefresherProvider)();
@@ -408,7 +533,7 @@ class _MenubarViewState extends ConsumerState<_MenubarBody> {
     }
     return switch (_pathFor(service)) {
       ServicePath.zapret => 'Zapret',
-      ServicePath.vpn => 'VPN',
+      ServicePath.vpn => _serviceVpnLabel(service),
       null => _zapret.routingEnabled && _vpnRunning ? 'Авто' : 'Выключено',
     };
   }
@@ -1566,11 +1691,16 @@ class _MenubarViewState extends ConsumerState<_MenubarBody> {
                   child: Row(
                     children: [
                       Flexible(
-                          child: Text(
-                        path == ServicePath.zapret ? 'Zapret' : 'VPN',
-                        style: const TextStyle(fontSize: 11),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                          child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          path == ServicePath.zapret
+                              ? 'Zapret'
+                              : _serviceVpnLabel(service),
+                          style: const TextStyle(fontSize: 11),
+                          maxLines: 1,
+                        ),
                       )),
                       if (selected && !showPing) ...[
                         const SizedBox(width: 3),
@@ -1678,6 +1808,7 @@ class _MenubarViewState extends ConsumerState<_MenubarBody> {
     await _changeRouting(
       () => _sites.put(rule, previousDomain: existing?.domain),
     );
+    if (Platform.isMacOS) _queueDependencyScan(rule);
   }
 
   Widget _appRules() => MenuPanel(
@@ -1798,16 +1929,19 @@ class _MenubarViewState extends ConsumerState<_MenubarBody> {
         title: Text(rule.name),
         children: [
           for (final route in AppRoute.values)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(context, route),
-              child: Row(
-                children: [
-                  Expanded(child: Text(route.label)),
-                  if (rule.route == route)
-                    const Icon(Icons.check_rounded, size: 16),
-                ],
+            if (ref.read(menuVpnSlotsProvider).enabled ||
+                route == rule.route ||
+                !{AppRoute.reserve, AppRoute.best}.contains(route))
+              SimpleDialogOption(
+                onPressed: () => Navigator.pop(context, route),
+                child: Row(
+                  children: [
+                    Expanded(child: Text(route.label)),
+                    if (rule.route == route)
+                      const Icon(Icons.check_rounded, size: 16),
+                  ],
+                ),
               ),
-            ),
         ],
       ),
     );
