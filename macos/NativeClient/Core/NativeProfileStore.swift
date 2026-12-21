@@ -39,20 +39,42 @@ public struct NativeProfileState: Sendable {
     public struct SiteRule: Codable, Equatable, Sendable {
         public let domain: String
         public let route: String
+        public let enabled: Bool
 
-        public init(domain: String, route: String) {
+        public init(domain: String, route: String, enabled: Bool = true) {
             self.domain = domain
             self.route = route
+            self.enabled = enabled
+        }
+
+        public init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(
+                domain: try values.decode(String.self, forKey: .domain),
+                route: try values.decode(String.self, forKey: .route),
+                enabled: try values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+            )
         }
     }
 
     public struct AppRule: Codable, Equatable, Sendable {
         public let app: String
         public let route: String
+        public let enabled: Bool
 
-        public init(app: String, route: String) {
+        public init(app: String, route: String, enabled: Bool = true) {
             self.app = app
             self.route = route
+            self.enabled = enabled
+        }
+
+        public init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(
+                app: try values.decode(String.self, forKey: .app),
+                route: try values.decode(String.self, forKey: .route),
+                enabled: try values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+            )
         }
     }
 
@@ -175,6 +197,49 @@ public struct NativeProfileStore: Sendable {
         }
     }
 
+    public func updateProfile(id: String, label: String, url: String? = nil) throws {
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedLabel.isEmpty else { throw StoreError.invalidJSON }
+        try update { snapshot, state in
+            try Self.requireProfile(id, in: state)
+            let existingURL = state.profiles.first { $0.id == id }?.url ?? ""
+            let nextURL = url?.trimmingCharacters(in: .whitespacesAndNewlines) ?? existingURL
+            if let index = snapshot.imports.firstIndex(where: { $0.id == id }) {
+                snapshot.imports[index] = Profile(id: id, label: trimmedLabel, url: nextURL, selectedMap: snapshot.imports[index].selectedMap)
+            } else {
+                var overrides = snapshot.profileOverrides ?? [:]
+                overrides[id] = ProfileOverride(label: trimmedLabel, url: nextURL)
+                snapshot.profileOverrides = overrides
+            }
+        }
+    }
+
+    public func deleteProfile(id: String) throws {
+        try Self.validateID(id)
+        try update { snapshot, state in
+            _ = try Self.requireProfile(id, in: state)
+            snapshot.imports.removeAll { $0.id == id }
+            var deleted = snapshot.deletedProfileIDs ?? []
+            deleted.insert(id)
+            snapshot.deletedProfileIDs = deleted
+            snapshot.selectedMaps.removeValue(forKey: id)
+            snapshot.subscriptionUpdates?.removeValue(forKey: id)
+            snapshot.profileOverrides?.removeValue(forKey: id)
+
+            let remaining = state.profiles.filter { $0.id != id }
+            if state.currentProfileId == id {
+                snapshot.currentProfileID = remaining.first?.id
+            }
+            if state.reserveSlot.profileId == id {
+                var slots = try Self.object(from: state.vpnSlotsJSON)
+                slots.removeValue(forKey: "profileId")
+                slots["enabled"] = false
+                snapshot.sidecars[Self.slotsName] = try Self.encodeJSON(slots)
+            }
+        }
+        try? FileManager.default.removeItem(at: storage.appendingPathComponent(Self.yamlName(id)))
+    }
+
     /// Imports a local UTF-8 YAML file verbatim. The consumer validates the core configuration.
     public func importYAML(from url: URL, label: String, subscriptionURL: String? = nil) throws -> String {
         let yaml = try Self.readYAML(at: url)
@@ -269,7 +334,11 @@ public struct NativeProfileStore: Sendable {
         try update { snapshot, state in
             var document = try Self.object(from: state.siteRulesJSON)
             document["rules"] = Self.replacingRules(
-                in: document, keyedBy: "domain", with: rules.map { ["domain": $0.domain, "route": $0.route] }
+                in: document, keyedBy: "domain", with: rules.map { rule in
+                    var item: JSONObject = ["domain": rule.domain, "route": rule.route]
+                    if !rule.enabled { item["enabled"] = false }
+                    return item
+                }
             )
             snapshot.sidecars[Self.siteRulesName] = try Self.encodeJSON(document)
         }
@@ -279,11 +348,20 @@ public struct NativeProfileStore: Sendable {
         try update { snapshot, state in
             var document = try Self.object(from: state.appRulesJSON)
             document["rules"] = Self.replacingRules(
-                in: document, keyedBy: "app", with: rules.map { ["app": $0.app, "route": $0.route] }
+                in: document, keyedBy: "app", with: rules.map { rule in
+                    var item: JSONObject = ["app": rule.app, "route": rule.route]
+                    if !rule.enabled { item["enabled"] = false }
+                    return item
+                }
             )
             document["onlyListed"] = onlyListed
             snapshot.sidecars[Self.appRulesName] = try Self.encodeJSON(document)
         }
+    }
+
+    private struct ProfileOverride: Codable {
+        let label: String
+        let url: String
     }
 
     private struct StoredState: Codable {
@@ -297,6 +375,8 @@ public struct NativeProfileStore: Sendable {
         var networkSettings: NetworkSettings?
         var sendDeviceHeaders: Bool?
         var webDAV: NativeWebDAV?
+        var profileOverrides: [String: ProfileOverride]?
+        var deletedProfileIDs: Set<String>?
 
         mutating func recordUpdate(id: String, at date: Date) {
             if subscriptionUpdates == nil { subscriptionUpdates = [:] }
@@ -334,9 +414,18 @@ public struct NativeProfileStore: Sendable {
         let decoder = JSONDecoder()
         let legacy = try snapshot.legacyConfig.map { try decoder.decode(LegacyConfig.self, from: $0) }
         let config = try Self.object(from: snapshot.legacyConfig)
-        let currentID = snapshot.currentProfileID ?? legacy?.currentProfileId
+        let deleted = snapshot.deletedProfileIDs ?? []
+        let overrides = snapshot.profileOverrides ?? [:]
+        let rawProfiles = ((legacy?.profiles ?? []) + snapshot.imports).filter { !deleted.contains($0.id) }
+        let profiles = rawProfiles.map { profile -> Profile in
+            if let ov = overrides[profile.id] {
+                return Profile(id: profile.id, label: ov.label, url: ov.url, selectedMap: profile.selectedMap)
+            }
+            return profile
+        }
+        let candidateCurrent = snapshot.currentProfileID ?? legacy?.currentProfileId
+        let currentID = candidateCurrent.flatMap { deleted.contains($0) ? profiles.first?.id : $0 }
         if let currentID { try Self.validateID(currentID) }
-        let profiles = (legacy?.profiles ?? []) + snapshot.imports
         var ids = Set<String>()
         var yamlURLs: [String: URL] = [:]
         for profile in profiles {
@@ -520,12 +609,14 @@ public struct NativeProfileStore: Sendable {
     }
 
     private static func replacingRules(
-        in document: JSONObject, keyedBy key: String, with rules: [[String: String]]
+        in document: JSONObject, keyedBy key: String, with rules: [JSONObject]
     ) -> [JSONObject] {
         let existing = document["rules"] as? [JSONObject] ?? []
         return rules.map { rule in
-            let previous = existing.first { $0[key] as? String == rule[key] } ?? [:]
-            return previous.merging(rule) { _, new in new }
+            var merged = existing.first { $0[key] as? String == rule[key] as? String } ?? [:]
+            merged.merge(rule) { _, new in new }
+            if rule["enabled"] == nil { merged.removeValue(forKey: "enabled") }
+            return merged
         }
     }
 

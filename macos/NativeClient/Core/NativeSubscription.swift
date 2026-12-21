@@ -4,7 +4,17 @@ import Foundation
 import IOKit
 
 public enum NativeSubscription {
+    public struct DownloadResult: Sendable {
+        public let data: Data
+        public let hwidNotSupported: Bool
+        public let hwidLimitReached: Bool
+    }
+
     public static func download(_ address: String, userAgent: String? = nil, sendDeviceHeaders: Bool = false) async throws -> Data {
+        try await downloadDetailed(address, userAgent: userAgent, sendDeviceHeaders: sendDeviceHeaders).data
+    }
+
+    public static func downloadDetailed(_ address: String, userAgent: String? = nil, sendDeviceHeaders: Bool = false) async throws -> DownloadResult {
         guard let components = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
               let scheme = components.scheme?.lowercased(), ["https", "http"].contains(scheme),
               let url = components.url, components.host != nil, components.user == nil, components.password == nil else {
@@ -31,7 +41,9 @@ public enum NativeSubscription {
                 data.append(byte)
             }
             guard !data.isEmpty else { throw Failure.empty }
-            return data
+            let hwidNotSupported = http.value(forHTTPHeaderField: "x-hwid-not-supported")?.lowercased() == "true"
+            let hwidLimitReached = http.value(forHTTPHeaderField: "x-hwid-max-devices-reached")?.lowercased() == "true"
+            return DownloadResult(data: data, hwidNotSupported: hwidNotSupported, hwidLimitReached: hwidLimitReached)
         } catch let failure as Failure {
             throw failure
         } catch is CancellationError {

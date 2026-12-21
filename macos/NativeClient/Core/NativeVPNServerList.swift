@@ -53,4 +53,34 @@ public struct NativeVPNServerList {
     public static func label(_ name: String) -> String {
         name.hasPrefix(NativeRouting.reservePrefix) ? String(name.dropFirst(NativeRouting.reservePrefix.count)) : name
     }
+
+    /// Picks a replacement server from `favorites` using measured `delays` (ms, <= 0 means timeout).
+    /// Switches immediately if `current` is outside favorites or timed out; otherwise requires a
+    /// noticeable speedup (>= 40 ms and >= 25% faster) to avoid flapping live connections.
+    public static func bestFavoriteCandidate(
+        favorites: [String],
+        current: String?,
+        delays: [String: Int],
+        minDeltaMs: Int = 40,
+        minImprovementRatio: Double = 0.25
+    ) -> (name: String, delay: Int)? {
+        guard let best = favorites
+            .compactMap({ name -> (name: String, delay: Int)? in
+                guard let ms = delays[name], ms > 0 else { return nil }
+                return (name, ms)
+            })
+            .min(by: { $0.delay < $1.delay }) else {
+            return nil
+        }
+        guard let current, favorites.contains(current) else {
+            return best
+        }
+        if current == best.name { return nil }
+        guard let currentDelay = delays[current], currentDelay > 0 else {
+            return best
+        }
+        let improvement = currentDelay - best.delay
+        let threshold = max(minDeltaMs, Int((Double(currentDelay) * minImprovementRatio).rounded(.up)))
+        return improvement >= threshold ? best : nil
+    }
 }

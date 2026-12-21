@@ -57,4 +57,39 @@ final class NativeVPNServerListTests: XCTestCase {
         nodes["Proxy"] = .init(name: "Proxy", type: "Selector", now: "REJECT", all: ["REJECT"])
         XCTAssertNil(NativeVPNServerList(config: config, proxies: nodes, reserve: false))
     }
+
+    func testBestFavoriteCandidateHandlesFailoverAndHysteresis() {
+        let favs = ["A", "B", "C"]
+        // Switches immediately when current is outside favorites.
+        let outside = NativeVPNServerList.bestFavoriteCandidate(
+            favorites: favs, current: "NonFav", delays: ["A": 120, "B": 80, "C": -1]
+        )
+        XCTAssertEqual(outside?.name, "B")
+        XCTAssertEqual(outside?.delay, 80)
+
+        // Switches immediately when current favorite timed out.
+        let failover = NativeVPNServerList.bestFavoriteCandidate(
+            favorites: favs, current: "A", delays: ["A": -1, "B": 150, "C": 95]
+        )
+        XCTAssertEqual(failover?.name, "C")
+
+        // Stays on current when improvement is small jitter (< 40 ms / < 25%).
+        let jitter = NativeVPNServerList.bestFavoriteCandidate(
+            favorites: favs, current: "A", delays: ["A": 100, "B": 82, "C": 140]
+        )
+        XCTAssertNil(jitter)
+
+        // Switches when another favorite is clearly faster (>= 40 ms and >= 25%).
+        let faster = NativeVPNServerList.bestFavoriteCandidate(
+            favorites: favs, current: "A", delays: ["A": 220, "B": 90, "C": 180]
+        )
+        XCTAssertEqual(faster?.name, "B")
+        XCTAssertEqual(faster?.delay, 90)
+
+        // Returns nil when no favorites respond.
+        let allDead = NativeVPNServerList.bestFavoriteCandidate(
+            favorites: favs, current: "A", delays: ["A": -1, "B": -1, "C": 0]
+        )
+        XCTAssertNil(allDead)
+    }
 }

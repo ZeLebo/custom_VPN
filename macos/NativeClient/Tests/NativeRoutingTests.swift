@@ -314,7 +314,98 @@ final class NativeRoutingTests: XCTestCase {
         XCTAssertTrue(r.contains("PROCESS-NAME,bestapp,\(NativeRouting.bestVpnGroup)"))
         XCTAssertTrue(r.contains("PROCESS-NAME,resapp,\(NativeRouting.reserveVpnGroup)"))
         XCTAssertTrue(r.contains("DOMAIN,a-only.cdn.net,BEST VPN / a.example.com"))
-        XCTAssertFalse(r.contains { $0.contains("shared.cdn.net") })
+        // Shared dependency across VPN-routed sites stays inside BEST VPN instead of leaking to DIRECT.
+        XCTAssertEqual(
+            r.filter { $0.hasPrefix("DOMAIN,shared.cdn.net,") },
+            ["DOMAIN,shared.cdn.net,\(NativeRouting.bestVpnGroup)", "DOMAIN,shared.cdn.net,REJECT"]
+        )
+    }
+
+    func testConflictingVPNDependenciesStayInVPNWhileDirectConflictRemainsUnresolved() throws {
+        let deps: [String: Any] = [
+            "google.ai": ["hosts": ["shared.google.test", "mixed.direct.test"]],
+            "www.reddit.com": ["hosts": ["shared.google.test"]],
+            "local.ru": ["hosts": ["mixed.direct.test"]],
+        ]
+        let sites: [[String: Any]] = [
+            ["domain": "google.ai", "route": "reserve"],
+            ["domain": "www.reddit.com", "route": "vpn"],
+            ["domain": "local.ru", "route": "direct"],
+        ]
+
+        let output = try NativeRouting.compose(
+            configuration: mergedReserveConfig(),
+            siteRules: sites,
+            appRules: [],
+            onlyListed: true,
+            zapretAvailable: false,
+            zapretRunning: false,
+            automatic: false,
+            manualRoutes: [:],
+            dependencies: deps
+        )
+        let r = rules(in: output)
+        XCTAssertEqual(
+            r.filter { $0.hasPrefix("DOMAIN,shared.google.test,") },
+            ["DOMAIN,shared.google.test,\(NativeRouting.bestVpnGroup)", "DOMAIN,shared.google.test,REJECT"]
+        )
+        XCTAssertFalse(r.contains { $0.contains("mixed.direct.test") })
+
+        let ctrl = try NativeRouting.controllerSettings(siteRules: sites, dependencies: deps, reserveEnabled: true)
+        let ctrlSites = try XCTUnwrap(ctrl["sites"] as? [[String: Any]])
+        XCTAssertTrue(ctrlSites.contains { ($0["host"] as? String) == "shared.google.test" && ($0["route"] as? String) == "vpn" })
+        XCTAssertFalse(ctrlSites.contains { ($0["host"] as? String) == "mixed.direct.test" })
+    }
+
+    func testProxyServersExtractsUniqueExternalHosts() {
+        let config: [String: Any] = [
+            "proxies": [
+                ["name": "n1", "type": "vless", "server": "Edge1.Example.org"],
+                ["name": "n2", "type": "vless", "server": "edge1.example.org"],
+                ["name": "n3", "type": "vless", "server": "203.0.113.10"],
+                ["name": "local", "type": "http", "server": "127.0.0.1"],
+                ["name": "direct", "type": "direct", "server": "ignored.example.org"],
+            ]
+        ]
+        XCTAssertEqual(NativeRouting.proxyServers(from: config), ["edge1.example.org", "203.0.113.10"])
+    }
+
+    func testRuleMatcherEvaluatesDomainsProcessesAndModes() {
+        let rules = [
+            "DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com,VPN (RESERV)",
+            "DOMAIN,exact.example.org,Proxy",
+            "PROCESS-NAME,agy,VPN (RESERV)",
+            "PROCESS-NAME-WILDCARD,codex*,BEST VPN",
+            "MATCH,DIRECT",
+        ]
+        XCTAssertEqual(
+            NativeRouting.matchRule(query: "https://daily-cloudcode-pa.googleapis.com/v1", in: rules),
+            .init(ruleType: "DOMAIN-SUFFIX", pattern: "daily-cloudcode-pa.googleapis.com", target: "VPN (RESERV)")
+        )
+        XCTAssertEqual(
+            NativeRouting.matchRule(query: "exact.example.org", in: rules)?.target,
+            "Proxy"
+        )
+        XCTAssertEqual(
+            NativeRouting.matchRule(query: "agy", in: rules)?.target,
+            "VPN (RESERV)"
+        )
+        XCTAssertEqual(
+            NativeRouting.matchRule(query: "codex-code-mode-host", in: rules)?.target,
+            "BEST VPN"
+        )
+        XCTAssertEqual(
+            NativeRouting.matchRule(query: "gosuslugi.ru", in: rules)?.target,
+            "DIRECT"
+        )
+        XCTAssertEqual(
+            NativeRouting.matchRule(query: "gosuslugi.ru", in: rules, mode: "global")?.target,
+            "GLOBAL"
+        )
+        XCTAssertEqual(
+            NativeRouting.matchRule(query: "agy", in: rules, mode: "direct")?.target,
+            "DIRECT"
+        )
     }
 
     func testBestAppsCanShareOneSiteProbeWithoutChangingOtherRoutes() throws {

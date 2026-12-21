@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public actor NativeZapretControl {
@@ -144,6 +145,71 @@ public actor NativeZapretControl {
     /// Once enqueued, an update keeps its place through acknowledgement or failure.
     public func apply(_ settings: Settings) async throws {
         try await enqueue(settings).value
+    }
+
+    public static func resolveVPNServerIPs(
+        hosts: [String],
+        preserving existing: [String] = [],
+        lookup: (@Sendable (String) -> [String])? = nil
+    ) -> [String] {
+        let resolve = lookup ?? { systemIPv4Lookup($0) }
+        var addresses = Set<String>()
+        for candidate in existing where isPublicIPv4(candidate) {
+            addresses.insert(candidate)
+        }
+        for host in hosts {
+            let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.contains(":") else { continue }
+            var addr = in_addr()
+            if trimmed.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 {
+                if isPublicIPv4(trimmed) {
+                    addresses.insert(trimmed)
+                }
+            } else {
+                for ip in resolve(trimmed) where isPublicIPv4(ip) {
+                    addresses.insert(ip)
+                }
+            }
+        }
+        return Array(addresses.sorted().prefix(512))
+    }
+
+    static func isPublicIPv4(_ value: String) -> Bool {
+        var addr = in_addr()
+        guard value.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return false }
+        let ip = UInt32(bigEndian: addr.s_addr)
+        let b0 = (ip >> 24) & 0xff
+        let b1 = (ip >> 16) & 0xff
+        if b0 == 0 || b0 == 10 || b0 == 127 { return false }
+        if b0 == 169 && b1 == 254 { return false }
+        if b0 == 172 && (16...31).contains(b1) { return false }
+        if b0 == 192 && b1 == 168 { return false }
+        // Exclude Mihomo FakeIP / RFC2544 benchmark range (198.18.0.0/15).
+        if b0 == 198 && (b1 == 18 || b1 == 19) { return false }
+        if b0 >= 224 { return false }
+        return true
+    }
+
+    private static func systemIPv4Lookup(_ host: String) -> [String] {
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &result) == 0, let head = result else { return [] }
+        defer { freeaddrinfo(head) }
+        var addresses: [String] = []
+        var cursor: UnsafeMutablePointer<addrinfo>? = head
+        while let current = cursor {
+            if let sa = current.pointee.ai_addr {
+                var sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                if inet_ntop(AF_INET, &sin, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    addresses.append(String(cString: buffer))
+                }
+            }
+            cursor = current.pointee.ai_next
+        }
+        return addresses
     }
 
     func enqueue(_ settings: Settings) -> Task<Void, any Error> {

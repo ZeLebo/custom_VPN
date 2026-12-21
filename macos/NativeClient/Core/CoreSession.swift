@@ -167,6 +167,54 @@ public actor CoreSession {
         try await request(method, payload: payload, timeout: defaultRequestTimeout)
     }
 
+    public func requestBatch(
+        _ method: String,
+        payloads: [String],
+        timeout: TimeInterval? = nil,
+        onResult: (@Sendable (Int, Data) -> Void)? = nil
+    ) async throws -> [Data] {
+        guard !isClosed else { throw CoreSessionError.closed }
+        guard !isRequestInFlight else { throw CoreSessionError.requestInFlight }
+        guard !method.isEmpty else { throw CoreSessionError.invalidRequest("Method must not be empty") }
+        guard !payloads.isEmpty else { return [] }
+        try Task.checkCancellation()
+
+        let boundedTimeout = Self.clampTimeout(timeout ?? defaultRequestTimeout)
+        var items: [(id: String, frame: Data)] = []
+        items.reserveCapacity(payloads.count)
+        for payload in payloads {
+            let requestID = UUID().uuidString
+            do {
+                var frame = try jsonEncoder.encode(OutgoingRequest(id: requestID, method: method, data: payload))
+                frame.append(0x0A)
+                items.append((id: requestID, frame: frame))
+            } catch {
+                throw CoreSessionError.invalidRequest("Failed to encode request: \(error.localizedDescription)")
+            }
+        }
+
+        isRequestInFlight = true
+        defer { isRequestInFlight = false }
+
+        do {
+            return try await resources.transport.performBatchRPC(
+                items: items,
+                expectedMethod: method,
+                timeout: boundedTimeout,
+                onResult: onResult
+            )
+        } catch let rpcError as CoreSessionError {
+            if case .rpcFailed = rpcError {
+                throw rpcError
+            }
+            await close()
+            throw rpcError
+        } catch {
+            await close()
+            throw error
+        }
+    }
+
     internal func request(_ method: String, payload: String? = nil, timeout: TimeInterval) async throws -> Data {
         guard !isClosed else { throw CoreSessionError.closed }
         guard !isRequestInFlight else { throw CoreSessionError.requestInFlight }
@@ -489,6 +537,36 @@ private final class SerialSocketWorker: @unchecked Sendable {
         }
     }
 
+    func performBatchRPC(
+        items: [(id: String, frame: Data)],
+        expectedMethod: String,
+        timeout: TimeInterval,
+        onResult: (@Sendable (Int, Data) -> Void)?
+    ) async throws -> [Data] {
+        let cancelFlag = AtomicFlag()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                queue.async {
+                    do {
+                        let data = try self.runBatchRPCSync(
+                            items: items,
+                            expectedMethod: expectedMethod,
+                            timeout: timeout,
+                            cancelFlag: cancelFlag,
+                            onResult: onResult
+                        )
+                        cont.resume(returning: data)
+                    } catch {
+                        cont.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            cancelFlag.set()
+            self.shutdownSocket()
+        }
+    }
+
     func closeAsync() async {
         closedFlag.set()
         shutdownSocket()
@@ -563,6 +641,59 @@ private final class SerialSocketWorker: @unchecked Sendable {
             }
             return line
         }
+    }
+
+    private func runBatchRPCSync(
+        items: [(id: String, frame: Data)],
+        expectedMethod: String,
+        timeout: TimeInterval,
+        cancelFlag: AtomicFlag,
+        onResult: (@Sendable (Int, Data) -> Void)?
+    ) throws -> [Data] {
+        guard !closedFlag.value, fd >= 0 else { throw CoreSessionError.closed }
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        var pending: [String: Int] = [:]
+        pending.reserveCapacity(items.count)
+        for (index, item) in items.enumerated() {
+            pending[item.id] = index
+            try writeAll(item.frame, method: expectedMethod, timeout: timeout, deadline: deadline, cancelFlag: cancelFlag)
+        }
+
+        var results = Array(repeating: Data(), count: items.count)
+        let decoder = JSONDecoder()
+        while !pending.isEmpty {
+            let line = try readLine(method: expectedMethod, timeout: timeout, deadline: deadline, cancelFlag: cancelFlag)
+            guard !line.isEmpty, String(bytes: line, encoding: .utf8) != nil else {
+                throw CoreSessionError.invalidResponse("Empty or invalid UTF-8 frame")
+            }
+            let envelope: ResponseEnvelope
+            do {
+                envelope = try decoder.decode(ResponseEnvelope.self, from: line)
+            } catch {
+                throw CoreSessionError.invalidResponse("Malformed JSON: \(error.localizedDescription)")
+            }
+            guard let method = envelope.method, !method.isEmpty else {
+                throw CoreSessionError.invalidResponse("Missing response method")
+            }
+            if method == "message" && (envelope.id == nil || envelope.id == "" || pending[envelope.id ?? ""] == nil) {
+                continue
+            }
+            guard let id = envelope.id, let index = pending.removeValue(forKey: id) else {
+                throw CoreSessionError.invalidResponse("Unexpected batch response id '\(envelope.id ?? "")'")
+            }
+            guard method == expectedMethod else {
+                throw CoreSessionError.invalidResponse("Response method '\(method)' did not match '\(expectedMethod)'")
+            }
+            guard let code = envelope.code else {
+                throw CoreSessionError.invalidResponse("Response missing integer code")
+            }
+            if code != 0 {
+                throw CoreSessionError.rpcFailed(method: method, code: code, response: line)
+            }
+            results[index] = line
+            onResult?(index, line)
+        }
+        return results
     }
 
     private func writeAll(_ data: Data, method: String, timeout: TimeInterval, deadline: TimeInterval, cancelFlag: AtomicFlag) throws {

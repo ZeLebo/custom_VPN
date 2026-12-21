@@ -38,6 +38,21 @@ final class NativeSystemNetworkTests: XCTestCase {
         XCTAssertNil(fake.journal)
     }
 
+    func testBlankExistingExceptionsListDoesNotBreakProxyApplyOrRestore() async throws {
+        let fake = FakeNetwork()
+        let network = fake.makeAdapter()
+        fake.set(["ExceptionsList": [""], "FTPPassive": 1], .proxies, FakeNetwork.wifi)
+
+        try await network.apply(proxy: .init(port: 7890, bypassDomains: ["localhost", "*.local"]))
+        XCTAssertEqual(fake.get(.proxies, FakeNetwork.wifi)?["ExceptionsList"] as? [String], ["localhost", "*.local"])
+        XCTAssertEqual(fake.get(.proxies, FakeNetwork.wifi)?["HTTPEnable"] as? Int, 1)
+
+        let report = try await network.restore()
+        XCTAssertTrue(report.changedExternally.isEmpty)
+        XCTAssertEqual(fake.get(.proxies, FakeNetwork.wifi)?["ExceptionsList"] as? [String], [""])
+        XCTAssertNil(fake.journal)
+    }
+
     func testWireGuardSplitDNSAndSubnetsBypassProxyOnlyWhileConnected() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

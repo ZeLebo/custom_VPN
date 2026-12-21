@@ -1,19 +1,37 @@
 import AppKit
 import Foundation
 import NativeCore
+import Network
 import ServiceManagement
 import UniformTypeIdentifiers
 
 @MainActor
 final class NativeDashboard: ObservableObject {
-    enum Editor: String { case addProfile, network, webDAV, connections }
+    enum Editor: String { case addProfile, editProfile, network, webDAV, connections }
 
     let menu = NativeMenuModel()
     @Published var editor: Editor?
     @Published private(set) var editorDraft = ""
+    @Published private(set) var editingProfileID: String?
+    @Published private(set) var editingProfileName = ""
+    @Published private(set) var editingProfileURL = ""
     @Published private(set) var webDAVDraft = NativeWebDAV()
     @Published private(set) var connections: [CoreEngine.Connection] = []
+    @Published private(set) var traffic = CoreEngine.Traffic(up: 0, down: 0)
     @Published private(set) var editorBusy = false
+    @Published private(set) var favoriteServers: Set<String> = []
+    @Published private(set) var autoFastestSlots: Set<String> = []
+    @Published private(set) var networkFlags: [String: Bool] = [:]
+    @Published private(set) var wireGuardDomainsCount = 0
+    var inspectorActive = false
+    private var uiVisible = false
+    private var telemetryTask: Task<Void, Never>?
+    private var autoFastestTask: Task<Void, Never>?
+    private var pathMonitor: NWPathMonitor?
+    private var lastPathStatus: NWPath.Status?
+    private var lastPathInterfaces: Set<NWInterface.InterfaceType> = []
+    private var wakeObserver: NSObjectProtocol?
+    private var recoveryDebounceTask: Task<Void, Never>?
     private var store: NativeProfileStore
     private let runtime: NativeLocalRuntime
     private let directory: URL
@@ -47,17 +65,22 @@ final class NativeDashboard: ObservableObject {
         screen.page = screen.startPage
         screen.tun = preferences.bool(forKey: "useTun")
         screen.automatic = preferences.bool(forKey: "automatic")
+        if let savedMode = preferences.string(forKey: "outboundMode"),
+           ["rule", "global", "direct"].contains(savedMode) {
+            mode = savedMode
+        }
         screen.application["autoRun"] = preferences.bool(forKey: "autoRun")
         if #available(macOS 13, *) { screen.autoLaunch = SMAppService.mainApp.status == .enabled }
         screen.manualRoutes = preferences.dictionary(forKey: "serviceRoutes") as? [String: String] ?? [:]
-        screen.tools = [["id": "copyInstalled", "name": "Скопировать настройки установленного CustomVPN"],
-                        ["id": "migrate", "name": "Импортировать файлы настроек"],
-                        ["id": "export", "name": "Сохранить резервную копию"],
+        favoriteServers = Set(preferences.stringArray(forKey: "favoriteServers") ?? [])
+        autoFastestSlots = Set(preferences.stringArray(forKey: "autoFastestSlots") ?? [])
+        screen.tools = [["id": "export", "name": "Сохранить резервную копию"],
                         ["id": "restore", "name": "Восстановить резервную копию"],
                         ["id": "webDAV", "name": "Резервная копия WebDAV"],
-                        ["id": "network", "name": "Параметры подключения"],
-                        ["id": "connections", "name": "Активные соединения"],
-                        ["id": "localEndpoint", "name": "Локальный прокси"]]
+                        ["id": "network", "name": "JSON-параметры ядра"],
+                        ["id": "localEndpoint", "name": "Скопировать прокси для терминала"],
+                        ["id": "copyInstalled", "name": "Миграция из старого CustomVPN"],
+                        ["id": "migrate", "name": "Импорт файлов настроек"]]
         menu.transport = { [weak self] method, arguments, reply in
             guard let self else { reply(NativeMenuFailure(message: "Контроллер закрыт")); return }
             self.dispatch(method, arguments: arguments ?? [:], reply: reply)
@@ -65,6 +88,7 @@ final class NativeDashboard: ObservableObject {
         do { refreshProfiles(try store.load()) }
         catch { menu.message = error.localizedDescription }
         publish()
+        startSystemObservers()
     }
 
     func startIfRequested() {
@@ -95,6 +119,13 @@ final class NativeDashboard: ObservableObject {
     func shutdown() async -> Bool {
         guard !shuttingDown else { return false }
         shuttingDown = true
+        stopSystemObservers()
+        telemetryTask?.cancel()
+        telemetryTask = nil
+        autoFastestTask?.cancel()
+        autoFastestTask = nil
+        recoveryDebounceTask?.cancel()
+        recoveryDebounceTask = nil
         operation?.cancel()
         await operation?.value
         proxyWatch?.cancel()
@@ -217,6 +248,7 @@ final class NativeDashboard: ObservableObject {
             mode = label
             do { try await reconfigureIfRunning() }
             catch { mode = previous; throw error }
+            preferences.set(label, forKey: "outboundMode")
             screen.config["mode"] = label
         case "profile":
             try store.setCurrentProfile(label)
@@ -232,7 +264,12 @@ final class NativeDashboard: ObservableObject {
             do { try await reconfigureIfRunning() }
             catch { try store.setReserve(profileId: previous.profileId, enabled: previous.enabled); throw error }
         case "server":
-            try await select(label, reserve: arguments["slot"] as? String == "reserve", state: state)
+            let slotKey = arguments["slot"] as? String == "reserve" ? "reserve" : "main"
+            if autoFastestSlots.remove(slotKey) != nil {
+                preferences.set(Array(autoFastestSlots).sorted(), forKey: "autoFastestSlots")
+                updateAutoFastestLoop()
+            }
+            try await select(label, reserve: slotKey == "reserve", state: state)
         case "automatic", "route":
             let previous = (screen.automatic, screen.manualRoutes)
             if action == "automatic" { screen.automatic = value as? Bool ?? false }
@@ -244,28 +281,55 @@ final class NativeDashboard: ObservableObject {
             catch { (screen.automatic, screen.manualRoutes) = previous; throw error }
             preferences.set(screen.automatic, forKey: "automatic")
             preferences.set(screen.manualRoutes, forKey: "serviceRoutes")
-        case "saveSite", "deleteSite":
+        case "saveSite", "deleteSite", "toggleSite":
             let name = try NativeRouting.normalizeSiteDomain(action == "saveSite" ? arguments["name"] as? String ?? "" : label)
             var rules = state.siteRules
             if action == "deleteSite" {
                 rules.removeAll { $0.domain == name }
+            } else if action == "toggleSite" {
+                let enabled = arguments["enabled"] as? Bool ?? true
+                if let index = rules.firstIndex(where: { $0.domain == name }) {
+                    rules[index] = .init(domain: rules[index].domain, route: rules[index].route, enabled: enabled)
+                }
             } else {
+                let existingEnabled = rules.first(where: { $0.domain == name })?.enabled ?? true
                 if let previous = arguments["previous"] as? String, previous != name {
                     rules.removeAll { $0.domain == previous }
                 }
-                let rule = NativeProfileState.SiteRule(domain: name, route: label)
+                let rule = NativeProfileState.SiteRule(domain: name, route: label, enabled: existingEnabled)
                 if let index = rules.firstIndex(where: { $0.domain == name }) { rules[index] = rule }
                 else { rules.append(rule) }
             }
             try store.setSiteRules(rules)
             do { try await reconfigureIfRunning() }
             catch { try store.setSiteRules(state.siteRules); throw error }
-        case "saveApp", "deleteApp", "saveApps", "onlyListed":
+        case "saveSitesBatch":
+            let domains = arguments["domains"] as? [String] ?? []
+            var rules = state.siteRules
+            for raw in domains {
+                let normalized = try NativeRouting.normalizeSiteDomain(raw)
+                if let index = rules.firstIndex(where: { $0.domain == normalized }) {
+                    rules[index] = .init(domain: normalized, route: label, enabled: true)
+                } else {
+                    rules.append(.init(domain: normalized, route: label, enabled: true))
+                }
+            }
+            try store.setSiteRules(rules)
+            do { try await reconfigureIfRunning() }
+            catch { try store.setSiteRules(state.siteRules); throw error }
+        case "saveApp", "deleteApp", "saveApps", "onlyListed", "toggleApp":
             var rules = state.appRules
             if action == "deleteApp" { rules.removeAll { $0.app == label } }
+            if action == "toggleApp" {
+                let enabled = arguments["enabled"] as? Bool ?? true
+                if let index = rules.firstIndex(where: { $0.app == label }) {
+                    rules[index] = .init(app: rules[index].app, route: rules[index].route, enabled: enabled)
+                }
+            }
             if action == "saveApp" {
                 let name = try appName(arguments["name"] as? String ?? "")
-                let rule = NativeProfileState.AppRule(app: name, route: label)
+                let existingEnabled = rules.first(where: { $0.app == name })?.enabled ?? true
+                let rule = NativeProfileState.AppRule(app: name, route: label, enabled: existingEnabled)
                 if let index = rules.firstIndex(where: { $0.app == name }) { rules[index] = rule }
                 else { rules.append(rule) }
             }
@@ -295,6 +359,67 @@ final class NativeDashboard: ObservableObject {
             guard connections.contains(where: { $0.id == label }) else { throw Failure.invalidInput }
             try await runtime.closeConnection(label)
             connections = try await runtime.connections()
+        case "closeAllConnections":
+            _ = try await runtime.closeConnections()
+            connections = try await runtime.connections()
+            menu.message = "Все активные соединения закрыты"
+        case "editProfile":
+            guard let profile = state.profiles.first(where: { $0.id == label }) else { throw Failure.missingProfile }
+            editingProfileID = profile.id
+            editingProfileName = profile.label ?? profile.id
+            editingProfileURL = profile.url
+            editor = .editProfile
+        case "saveProfileMeta":
+            guard let id = arguments["id"] as? String else { throw Failure.invalidInput }
+            let name = arguments["name"] as? String ?? ""
+            let url = arguments["url"] as? String
+            try store.updateProfile(id: id, label: name, url: url)
+            editor = nil
+        case "deleteProfile":
+            try store.deleteProfile(id: label)
+            let updated = try store.load()
+            if updated.currentProfileId == nil, screen.localPort != nil {
+                _ = try? await restoreSystemNetwork()
+                await runtime.stop()
+                clearRuntime()
+            } else {
+                try await reconfigureIfRunning()
+            }
+        case "networkFlag":
+            guard let key = arguments["key"] as? String, let enabled = value as? Bool else { throw Failure.invalidInput }
+            if key == "overrideDNS" {
+                try store.setNetworkSettings(patch: [:], overrideNetworkSettings: state.overrideNetworkSettings, overrideDNS: enabled)
+            } else if key == "ipv6" {
+                try store.setNetworkSettings(patch: ["ipv6": enabled], overrideNetworkSettings: true, overrideDNS: state.overrideDNS)
+            } else {
+                throw Failure.invalidInput
+            }
+            do { try await reconfigureIfRunning() }
+            catch {
+                try store.setNetworkSettings(patch: try jsonObject(state.patchClashConfigJSON), overrideNetworkSettings: state.overrideNetworkSettings, overrideDNS: state.overrideDNS)
+                throw error
+            }
+        case "selectFastest", "toggleAutoFastest":
+            let slotKey = label == "reserve" ? "reserve" : "main"
+            let slotTitle = slotKey == "reserve" ? "RESERV" : "MAIN"
+            if autoFastestSlots.contains(slotKey) {
+                autoFastestSlots.remove(slotKey)
+                preferences.set(Array(autoFastestSlots).sorted(), forKey: "autoFastestSlots")
+                updateAutoFastestLoop()
+                menu.message = "Автовыбор по избранным для \(slotTitle) выключен"
+                return
+            }
+            let isReserve = slotKey == "reserve"
+            guard let list = screen.serverList(reserve: isReserve) else { throw Failure.invalidInput }
+            let favoritesInSlot = list.names.filter { favoriteServers.contains(NativeVPNServerList.label($0)) }
+            guard !favoritesInSlot.isEmpty else {
+                menu.message = "Отметьте нужные серверы звёздочкой ★"
+                return
+            }
+            autoFastestSlots.insert(slotKey)
+            preferences.set(Array(autoFastestSlots).sorted(), forKey: "autoFastestSlots")
+            try await evaluateAutoFastest(slot: slotKey, state: state, announce: true)
+            updateAutoFastestLoop()
         case "saveWebDAV", "uploadWebDAV", "restoreWebDAV":
             guard let configuration = value as? NativeWebDAV else { throw Failure.invalidInput }
             try await updateWebDAV(configuration, action: action, state: state)
@@ -343,7 +468,7 @@ final class NativeDashboard: ObservableObject {
                 editor = .connections
             }
             else if label == "localEndpoint" {
-                menu.message = screen.localPort.map { "HTTP/SOCKS5 127.0.0.1:\($0)" } ?? "Запустите локальный прокси"
+                copyTerminalProxy()
             } else { throw Failure.noSystemIntegration }
         case "pingNodes":
             guard let slot = arguments["slot"] as? String, ["main", "reserve"].contains(slot),
@@ -351,9 +476,20 @@ final class NativeDashboard: ObservableObject {
             screen.pingingSlot = slot
             defer { screen.pingingSlot = nil }
             for name in list.names { screen.results[name] = nil }
+            publish()
+            let results = try await runtime.delays(
+                proxies: list.names,
+                url: "https://www.gstatic.com/generate_204",
+                concurrency: 16
+            ) { [weak self] name, delay in
+                Task { @MainActor [weak self] in
+                    guard let self, self.screen.pingingSlot == slot else { return }
+                    self.screen.results[name] = delay ?? -1
+                    self.publish()
+                }
+            }
             for name in list.names {
-                publish()
-                screen.results[name] = try await runtime.delay(proxy: name, url: "https://www.gstatic.com/generate_204") ?? -1
+                screen.results[name] = (results[name] ?? nil) ?? -1
             }
         case "pingRoutes", "checkConnections":
             guard screen.localPort != nil else { throw Failure.missingListener }
@@ -378,7 +514,7 @@ final class NativeDashboard: ObservableObject {
         switch editor {
         case .addProfile: action = localFile ? "addLocalProfile" : "addSubscription"
         case .network: action = "saveNetwork"
-        case .webDAV, .connections: return
+        case .editProfile, .webDAV, .connections: return
         }
         submit(action, value: draft)
     }
@@ -388,9 +524,247 @@ final class NativeDashboard: ObservableObject {
         submit(action, value: configuration)
     }
 
+    func submitProfileEdit(id: String, name: String, url: String) {
+        guard editor == .editProfile, !editorBusy else { return }
+        editorBusy = true
+        dispatch("action", arguments: ["action": "saveProfileMeta", "id": id, "name": name, "url": url]) { [weak self] result in
+            guard let self else { return }
+            self.editorBusy = false
+            if let error = result as? NativeMenuFailure { self.menu.message = error.message }
+            else { self.publish() }
+        }
+    }
+
+    func toggleFavorite(_ serverLabel: String) {
+        if favoriteServers.contains(serverLabel) { favoriteServers.remove(serverLabel) }
+        else { favoriteServers.insert(serverLabel) }
+        preferences.set(Array(favoriteServers).sorted(), forKey: "favoriteServers")
+    }
+
+    func copyTerminalProxy() {
+        guard let port = screen.localPort else {
+            menu.message = "Сначала включите VPN"
+            return
+        }
+        let command = "export http_proxy=http://127.0.0.1:\(port) https_proxy=http://127.0.0.1:\(port) all_proxy=socks5://127.0.0.1:\(port)"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(command, forType: .string)
+        menu.message = "Скопировано: export http_proxy=…:\(port)"
+    }
+
+    func testRule(_ query: String) -> NativeRouting.RuleMatch? {
+        let rules = screen.config["rule"] as? [String] ?? screen.config["rules"] as? [String] ?? []
+        let activeMode = screen.config["mode"] as? String ?? mode ?? "rule"
+        return NativeRouting.matchRule(query: query, in: rules, mode: activeMode)
+    }
+
+    var vpnHasNoTransport: Bool {
+        screen.localPort != nil && !screen.tun && !screen.systemProxy
+    }
+
+    var localPortValue: UInt16? { screen.localPort }
+
+    func setUIVisible(_ visible: Bool) {
+        uiVisible = visible
+        if visible {
+            startTelemetryLoop()
+        } else {
+            telemetryTask?.cancel()
+            telemetryTask = nil
+            traffic = CoreEngine.Traffic(up: 0, down: 0)
+        }
+    }
+
+    func pollConnectionsNow() {
+        Task { [weak self] in
+            guard let self, self.screen.localPort != nil else { return }
+            if let list = try? await self.runtime.connections() {
+                self.connections = list
+            }
+        }
+    }
+
+    private func startTelemetryLoop() {
+        telemetryTask?.cancel()
+        telemetryTask = Task { [weak self] in
+            var tick = 0
+            while !Task.isCancelled {
+                guard let self, self.uiVisible else { return }
+                if self.screen.localPort != nil, self.operation == nil {
+                    if let sample = try? await self.runtime.traffic() {
+                        self.traffic = sample
+                    }
+                    if tick % 2 == 0 {
+                        if let list = try? await self.runtime.connections() {
+                            self.connections = list
+                        }
+                    }
+                } else {
+                    if self.traffic != CoreEngine.Traffic(up: 0, down: 0) {
+                        self.traffic = CoreEngine.Traffic(up: 0, down: 0)
+                    }
+                    if !self.connections.isEmpty {
+                        self.connections = []
+                    }
+                }
+                tick += 1
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) }
+                catch { return }
+            }
+        }
+    }
+
+    private func startSystemObservers() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let types = Set(path.availableInterfaces.map(\.type))
+            let status = path.status
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let previousStatus = self.lastPathStatus
+                let previousTypes = self.lastPathInterfaces
+                self.lastPathStatus = status
+                self.lastPathInterfaces = types
+                guard previousStatus != nil,
+                      status == .satisfied,
+                      previousStatus != .satisfied || previousTypes != types else { return }
+                self.scheduleNetworkRecovery()
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "NativeDashboard.networkPath"))
+        pathMonitor = monitor
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleNetworkRecovery()
+            }
+        }
+    }
+
+    private func stopSystemObservers() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+    }
+
+    private func scheduleNetworkRecovery() {
+        guard screen.localPort != nil, !shuttingDown else { return }
+        recoveryDebounceTask?.cancel()
+        recoveryDebounceTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 1_500_000_000) } catch { return }
+            guard let self, self.screen.localPort != nil, self.operation == nil, !self.recoveringNetwork, !self.shuttingDown else { return }
+            let alive = await self.runtime.activePort(checkTunnelRoutes: true) != nil
+            if alive {
+                _ = try? await self.runtime.closeConnections()
+                if self.screen.systemProxy, let port = self.screen.localPort,
+                   let bypass = WireGuardBypass.current(), bypass != self.proxyBypass {
+                    self.recoveringNetwork = true
+                    defer { self.recoveringNetwork = false }
+                    try? await self.changeSystemProxy(port: port, previousPort: port, exceptions: bypass)
+                }
+                if !self.autoFastestSlots.isEmpty, let state = try? self.store.load() {
+                    for slot in self.autoFastestSlots.sorted() {
+                        _ = try? await self.evaluateAutoFastest(slot: slot, state: state, announce: false)
+                    }
+                    self.publish()
+                }
+            } else {
+                await self.restartRuntime()
+            }
+        }
+    }
+
+    private func updateAutoFastestLoop() {
+        autoFastestTask?.cancel()
+        autoFastestTask = nil
+        guard screen.localPort != nil, !autoFastestSlots.isEmpty, !shuttingDown else { return }
+        autoFastestTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 180_000_000_000) } catch { return }
+                guard let self, self.screen.localPort != nil, !self.autoFastestSlots.isEmpty, !self.shuttingDown else { return }
+                guard self.operation == nil, !self.recoveringNetwork else { continue }
+                guard let state = try? self.store.load() else { continue }
+                var changed = false
+                for slot in self.autoFastestSlots.sorted() {
+                    guard !Task.isCancelled, self.operation == nil, !self.recoveringNetwork else { break }
+                    if (try? await self.evaluateAutoFastest(slot: slot, state: state, announce: false)) == true {
+                        changed = true
+                    }
+                }
+                if changed { self.publish() }
+            }
+        }
+    }
+
+    @discardableResult
+    private func evaluateAutoFastest(slot: String, state: NativeProfileState, announce: Bool) async throws -> Bool {
+        let isReserve = slot == "reserve"
+        guard let list = screen.serverList(reserve: isReserve) else { return false }
+        let favoritesInSlot = list.names.filter { favoriteServers.contains(NativeVPNServerList.label($0)) }
+        guard !favoritesInSlot.isEmpty else { return false }
+
+        screen.pingingSlot = slot
+        defer { screen.pingingSlot = nil }
+        if announce { publish() }
+
+        let measured = try await runtime.delays(
+            proxies: favoritesInSlot,
+            url: "https://www.gstatic.com/generate_204",
+            concurrency: 16
+        ) { [weak self] name, delay in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.screen.results[name] = delay ?? -1
+                if announce { self.publish() }
+            }
+        }
+        var delays: [String: Int] = [:]
+        for name in favoritesInSlot {
+            let value = (measured[name] ?? nil) ?? -1
+            screen.results[name] = value
+            delays[name] = value
+        }
+
+        if let candidate = NativeVPNServerList.bestFavoriteCandidate(
+            favorites: favoritesInSlot,
+            current: list.selected,
+            delays: delays
+        ) {
+            try await select(candidate.name, reserve: isReserve, state: state)
+            if announce {
+                menu.message = "Автовыбор: \(NativeVPNServerList.label(candidate.name)) (\(candidate.delay) мс)"
+            }
+            return true
+        }
+        if announce {
+            if let current = list.selected, let delay = delays[current], delay > 0 {
+                menu.message = "Автовыбор включён · лучший уже выбран (\(NativeVPNServerList.label(current)), \(delay) мс)"
+            } else {
+                menu.message = "Ни один из избранных серверов не ответил"
+            }
+        }
+        return false
+    }
+
     func refreshConnections(closing id: String? = nil) {
-        guard editor == .connections, !editorBusy else { return }
+        guard !editorBusy else { return }
         submit(id == nil ? "refreshConnections" : "closeConnection", value: id ?? "")
+    }
+
+    func closeAllConnections() {
+        guard !editorBusy else { return }
+        submit("closeAllConnections", value: "")
+    }
+
+    func quickAction(_ action: String, value: Any? = nil, fields: [String: Any] = [:]) {
+        menu.send(action, value: value, fields: fields)
     }
 
     private func submit(_ action: String, value: Any) {
@@ -431,7 +805,13 @@ final class NativeDashboard: ObservableObject {
 
     private func updateSubscription(address: String, existing: NativeProfileState.Profile?, state: NativeProfileState) async throws {
         let patch = try jsonObject(state.patchClashConfigJSON)
-        let downloaded = try await NativeSubscription.download(address, userAgent: patch["global-ua"] as? String, sendDeviceHeaders: state.sendDeviceHeaders)
+        let result = try await NativeSubscription.downloadDetailed(address, userAgent: patch["global-ua"] as? String, sendDeviceHeaders: state.sendDeviceHeaders)
+        if result.hwidNotSupported && !state.sendDeviceHeaders {
+            menu.message = "Сервер подписки требует HWID — включите «Отправлять заголовки устройства» в Настройках и обновите профиль"
+        } else if result.hwidLimitReached {
+            menu.message = "Достигнут лимит устройств на сервере подписки"
+        }
+        let downloaded = result.data
         let bytes = try NativeXraySubscription.convertIfNeeded(downloaded) ?? downloaded
         try Task.checkCancellation()
         if let existing, let previous = state.profileYAMLURLs[existing.id],
@@ -516,6 +896,10 @@ final class NativeDashboard: ObservableObject {
         screen.config = try JSONSerialization.jsonObject(with: prepared.configuration) as? [String: Any] ?? [:]
         screen.proxies = try await runtime.proxies()
         screen.results.removeAll()
+        if screen.zapretRunning {
+            await syncZapretIfNeeded(state: state, configuration: screen.config)
+        }
+        updateAutoFastestLoop()
     }
 
     private func reconfigureIfRunning() async throws {
@@ -574,6 +958,8 @@ final class NativeDashboard: ObservableObject {
     }
 
     private func clearRuntime() {
+        autoFastestTask?.cancel()
+        autoFastestTask = nil
         screen.localPort = nil
         screen.connectionStartedAt = nil
         screen.proxies = [:]
@@ -694,21 +1080,63 @@ final class NativeDashboard: ObservableObject {
 
     private func updateZapret(_ action: String, value: Any?, state: NativeProfileState) async throws {
         guard let existing = (try await zapret.readStatus())?.settings else { throw Failure.noSystemIntegration }
-        let sites = state.siteRules.map { ["domain": $0.domain, "route": $0.route] }
-        let routed = try NativeRouting.controllerSettings(siteRules: sites, dependencies: jsonObject(state.siteDependenciesJSON), reserveEnabled: state.reserveSlot.enabled)
         let enabled = action == "zapret" ? value as? Bool ?? false : existing.enabled
         let strategy = action == "strategy" ? value as? String ?? existing.strategy : existing.strategy
         let ipset = action == "ipset" ? value as? String ?? existing.ipset : existing.ipset
-        let settings = NativeZapretControl.Settings(
-            enabled: enabled, strategy: strategy, ipset: ipset,
-            sites: try JSONDecoder().decode([NativeZapretControl.Settings.Site].self, from: JSONSerialization.data(withJSONObject: routed["sites"] ?? [])),
-            customHosts: routed["customHosts"] as? [String] ?? [],
-            udpBypassPorts: try JSONDecoder().decode([NativeZapretControl.Settings.PortRange].self, from: JSONSerialization.data(withJSONObject: routed["udpBypassPorts"] ?? [])),
-            vpnServers: existing.vpnServers
+        let settings = try await buildZapretSettings(
+            existing: existing,
+            enabled: enabled,
+            strategy: strategy,
+            ipset: ipset,
+            state: state,
+            configuration: screen.config
         )
         try await zapret.apply(settings)
         _ = await refreshZapret()
         try await reconfigureIfRunning()
+    }
+
+    private func buildZapretSettings(
+        existing: NativeZapretControl.Settings,
+        enabled: Bool,
+        strategy: String,
+        ipset: String,
+        state: NativeProfileState,
+        configuration: [String: Any]
+    ) async throws -> NativeZapretControl.Settings {
+        let sites = state.siteRules.map { ["domain": $0.domain, "route": $0.route] }
+        let routed = try NativeRouting.controllerSettings(
+            siteRules: sites,
+            dependencies: jsonObject(state.siteDependenciesJSON),
+            reserveEnabled: state.reserveSlot.enabled
+        )
+        let proxyHosts = NativeRouting.proxyServers(from: configuration)
+        let vpnServers = await Task.detached {
+            NativeZapretControl.resolveVPNServerIPs(hosts: proxyHosts, preserving: existing.vpnServers)
+        }.value
+        return NativeZapretControl.Settings(
+            enabled: enabled,
+            strategy: strategy,
+            ipset: ipset,
+            sites: try JSONDecoder().decode([NativeZapretControl.Settings.Site].self, from: JSONSerialization.data(withJSONObject: routed["sites"] ?? [])),
+            customHosts: routed["customHosts"] as? [String] ?? [],
+            udpBypassPorts: try JSONDecoder().decode([NativeZapretControl.Settings.PortRange].self, from: JSONSerialization.data(withJSONObject: routed["udpBypassPorts"] ?? [])),
+            vpnServers: vpnServers
+        )
+    }
+
+    private func syncZapretIfNeeded(state: NativeProfileState, configuration: [String: Any]) async {
+        guard let existing = (try? await zapret.readStatus())?.settings, existing.enabled else { return }
+        guard let updated = try? await buildZapretSettings(
+            existing: existing,
+            enabled: existing.enabled,
+            strategy: existing.strategy,
+            ipset: existing.ipset,
+            state: state,
+            configuration: configuration
+        ), updated != existing else { return }
+        try? await zapret.apply(updated)
+        _ = await refreshZapret()
     }
 
     private static func systemNetwork(_ directory: URL) -> NativeSystemNetwork {
@@ -733,6 +1161,10 @@ final class NativeDashboard: ObservableObject {
         guard let list = screen.serverList(reserve: reserve), let group = list.selector,
               list.names.contains(proxy) else { throw Failure.invalidInput }
         try await runtime.select(proxy: proxy, in: group)
+        let app = (try? jsonObject(state.appSettingJSON)) ?? [:]
+        if app["closeConnections"] as? Bool ?? true {
+            _ = try? await runtime.closeConnections()
+        }
         if reserve, let id = state.reserveSlot.profileId {
             var selections = state.reserveSlot.selectedMap
             selections[NativeVPNServerList.label(group)] = NativeVPNServerList.label(proxy)
@@ -934,11 +1366,22 @@ final class NativeDashboard: ObservableObject {
         screen.currentProfile = state.currentProfileId
         screen.reserveProfile = state.reserveSlot.profileId
         screen.reserveEnabled = state.reserveSlot.enabled
-        screen.siteRules = state.siteRules.map { ["domain": $0.domain, "route": $0.route] }
-        screen.appRules = state.appRules.map { ["app": $0.app, "route": $0.route] }
+        screen.siteRules = state.siteRules.map { ["domain": $0.domain, "route": $0.route, "enabled": $0.enabled] }
+        screen.appRules = state.appRules.map { ["app": $0.app, "route": $0.route, "enabled": $0.enabled] }
         screen.onlyListed = state.appRulesOnlyListed
+        let app = (try? jsonObject(state.appSettingJSON)) ?? [:]
+        let patch = (try? jsonObject(state.patchClashConfigJSON)) ?? [:]
+        networkFlags = [
+            "ipv6": patch["ipv6"] as? Bool ?? true,
+            "overrideDNS": state.overrideDNS,
+            "overrideProviderSettings": state.overrideNetworkSettings,
+            "closeConnections": app["closeConnections"] as? Bool ?? true,
+        ]
+        let wgCount = max(0, (WireGuardBypass.current() ?? WireGuardBypass.local).count - WireGuardBypass.local.count)
+        wireGuardDomainsCount = wgCount
         screen.application["sendDeviceHeaders"] = state.sendDeviceHeaders
         screen.application["overrideProviderSettings"] = state.overrideNetworkSettings
+        screen.application["closeConnections"] = app["closeConnections"] as? Bool ?? true
     }
 
     private func snapshot() -> [String: Any] { screen.revision += 1; return screen.snapshot() }

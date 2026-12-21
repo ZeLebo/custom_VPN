@@ -165,14 +165,30 @@ final class NativeLocalRuntimeTests: XCTestCase {
     }
 
     func testTUNHostDetectionPreservesCustomConfigurationAndOtherModes() throws {
-        func sniffer(_ config: String, tunnel: Bool = true) throws -> [String: Any]? {
+        func scoped(_ config: String, tunnel: Bool = true) throws -> [String: Any] {
             let data = try NativeLocalRuntime.isolatedConfiguration(Data(config.utf8), port: 7890, tunnel: tunnel)
-            let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-            return json["sniffer"] as? [String: Any]
+            return try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+        func sniffer(_ config: String, tunnel: Bool = true) throws -> [String: Any]? {
+            try scoped(config, tunnel: tunnel)["sniffer"] as? [String: Any]
         }
         XCTAssertNil(try sniffer(#"{"mode":"direct"}"#))
-        XCTAssertNil(try sniffer(#"{"mode":"global"}"#))
         XCTAssertNil(try sniffer(#"{"mode":"rule"}"#, tunnel: false))
+        for mode in ["rule", "global"] {
+            let auto = try XCTUnwrap(try sniffer(#"{"mode":"\#(mode)"}"#))
+            XCTAssertEqual(auto["enable"] as? Bool, true)
+            XCTAssertEqual(auto["parse-pure-ip"] as? Bool, true)
+            XCTAssertEqual(auto["override-destination"] as? Bool, true)
+            XCTAssertEqual(auto["force-dns-mapping"] as? Bool, true)
+            let sniff = auto["sniff"] as? [String: [String: [String]]]
+            XCTAssertEqual(sniff?["TLS"]?["ports"], ["443", "8443", "5228"])
+            XCTAssertEqual(sniff?["QUIC"]?["ports"], ["443", "8443"])
+            XCTAssertEqual(sniff?["HTTP"]?["ports"], ["80", "8080-8880"])
+        }
+        let withDNS = try scoped(#"{"mode":"rule","dns":{"enable":true,"nameserver":["1.1.1.1"]}}"#)
+        let dns = try XCTUnwrap(withDNS["dns"] as? [String: Any])
+        XCTAssertEqual(dns["direct-nameserver"] as? [String], ["system://"])
+
         let custom = try sniffer(#"{"sniffer":{"enable":true,"parse-pure-ip":false,"sniff":{"HTTP":{"ports":["8888"]}}}}"#)
         XCTAssertEqual(custom?["parse-pure-ip"] as? Bool, false)
         let ports = custom?["sniff"] as? [String: [String: [String]]]
@@ -210,7 +226,7 @@ final class NativeLocalRuntimeTests: XCTestCase {
         vpn.bind(('127.0.0.1', int(sys.argv[2])))
         vpn.listen()
         vpn.settimeout(2)
-        for port in (80, 443):
+        for port in (80, 443, 8443):
             with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=3) as sock:
                 sock.sendall(b'\x05\x01\x00')
                 assert sock.recv(2) == b'\x05\x00'
@@ -226,7 +242,77 @@ final class NativeLocalRuntimeTests: XCTestCase {
                     sock.sendall(out.read())
                 with vpn.accept()[0] as upstream:
                     upstream.settimeout(2)
-                    assert upstream.recv(512).startswith(('CONNECT 192.0.2.1:%d ' % port).encode())
+                    line = upstream.recv(512)
+                    assert line.startswith(('CONNECT guard.test:%d ' % port).encode()), line
+    """#
+
+    func testInPlaceReconfigurationClosesStaleConnectionsAndKeepsPort() async throws {
+        guard let path = ProcessInfo.processInfo.environment["CUSTOMVPN_TEST_CORE"] else {
+            throw XCTSkip("Set CUSTOMVPN_TEST_CORE to the non-privileged workspace core")
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let runtime = NativeLocalRuntime(executable: URL(fileURLWithPath: path), directory: directory)
+        let upstream = try LoopbackProxy.freePort()
+        let first = Data("""
+        {"mode":"rule","log-level":"silent","find-process-mode":"off",
+         "proxies":[{"name":"vpn","type":"http","server":"127.0.0.1","port":\(upstream)}],
+         "rule":["MATCH,vpn"]}
+        """.utf8)
+        let second = Data("""
+        {"mode":"rule","log-level":"silent","find-process-mode":"off",
+         "proxies":[{"name":"vpn","type":"http","server":"127.0.0.1","port":\(upstream)}],
+         "rule":["MATCH,REJECT"]}
+        """.utf8)
+
+        let ready = Pipe()
+        let holder = Process()
+        holder.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        holder.arguments = ["-u", "-c", Self.staleConnectionProbe, String(upstream)]
+        holder.standardOutput = ready
+        holder.standardError = FileHandle.nullDevice
+        do {
+            let port = try await runtime.replace(configuration: first)
+            holder.arguments?.append(String(port))
+            try holder.run()
+            let line = String(decoding: ready.fileHandleForReading.availableData, as: UTF8.self)
+            XCTAssertTrue(line.contains("CONNECTED"), line)
+            let updated = try await runtime.replace(configuration: second) { _, _ in
+                XCTFail("In-place reload must not reactivate system proxy")
+            }
+            XCTAssertEqual(updated, port)
+            holder.waitUntilExit()
+            XCTAssertEqual(holder.terminationStatus, 0)
+        } catch {
+            if holder.isRunning { holder.terminate() }
+            await runtime.shutdown()
+            throw error
+        }
+        await runtime.shutdown()
+    }
+
+    private static let staleConnectionProbe = #"""
+    import socket, sys
+    upstream_port, proxy_port = int(sys.argv[1]), int(sys.argv[2])
+    with socket.socket() as upstream:
+        upstream.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        upstream.bind(('127.0.0.1', upstream_port))
+        upstream.listen()
+        upstream.settimeout(5)
+        with socket.create_connection(('127.0.0.1', proxy_port), timeout=3) as client:
+            client.settimeout(5)
+            client.sendall(b'CONNECT keepalive.test:443 HTTP/1.1\r\nHost: keepalive.test:443\r\n\r\n')
+            conn, _ = upstream.accept()
+            with conn:
+                conn.settimeout(5)
+                assert conn.recv(512).startswith(b'CONNECT keepalive.test:443 ')
+                conn.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
+                assert b'200' in client.recv(512)
+                print('CONNECTED', flush=True)
+                sys.stdout.close()
+                # Reconfigure must close this stale tunnel connection promptly.
+                data = client.recv(64)
+                assert data == b'', f'Expected EOF after reload, got {data!r}'
     """#
 
     func testUnsupportedUDPDoesNotReachDirectListenerForVPNDomain() async throws {

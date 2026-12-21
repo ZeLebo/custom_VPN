@@ -160,14 +160,13 @@ struct NativeApp {
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         guard let preferences = UserDefaults(suiteName: "customvpn.preview.\(UUID())") else { throw AppError.unexpectedSelection }
         let dashboard = NativeDashboard(executable: try coreExecutable(), directory: temporary, preferences: preferences)
-        let pages = ["home", "vpn", "zapret", "routes", "settings", "first-launch", "routes-active", "home-active"]
+        let pages = ["home", "vpn", "routes", "inspector", "settings", "first-launch", "routes-active", "home-active"]
         for (index, page) in pages.enumerated() {
             var projection = try previewProjection(page: page)
             projection.revision = index + 2
             try dashboard.menu.receive(projection.snapshot())
-            let host = NSHostingView(rootView: NativeDevelopmentView(dashboard: dashboard))
+            let host = NSHostingView(rootView: NativeStudioView(dashboard: dashboard))
             let bounds = NSRect(origin: .zero, size: MenuController.menuSize)
-            guard host.fittingSize == bounds.size else { throw AppError.unexpectedMenuSize }
             let window = NSWindow(contentRect: bounds.offsetBy(dx: -10_000, dy: -10_000), styleMask: .borderless, backing: .buffered, defer: false)
             window.contentView = host
             host.frame = bounds
@@ -239,19 +238,20 @@ struct NativeApp {
             case .missingIcon: return "В сборке отсутствует штатная иконка"
             case .unexpectedSelection: return "Ядро не подтвердило выбор тестового маршрута"
             case .unexpectedAppearance: return "Карточка или оформление отличаются от ожидаемых"
-            case .unexpectedMenuSize: return "Размер меню отличается от 375 × 600 точек"
+            case .unexpectedMenuSize: return "Размер меню отличается от ожидаемого"
             }
         }
     }
 }
 
 @MainActor
-private final class MenuController: NSObject, NSApplicationDelegate {
-    static let menuSize = NSSize(width: 375, height: 600)
+final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate, NSMenuDelegate {
+    static let menuSize = NSSize(width: 396, height: 616)
     private let popover = NSPopover()
     private let contextMenu = NSMenu()
     private let dashboard: NativeDashboard
     private var item: NSStatusItem?
+    private var detachedWindow: NSWindow?
     private var iconUpdate: AnyCancellable?
 
     init(dashboard: NativeDashboard) { self.dashboard = dashboard }
@@ -262,22 +262,40 @@ private final class MenuController: NSObject, NSApplicationDelegate {
         item.button?.action = #selector(toggleMenu)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         self.item = item
-        iconUpdate = dashboard.menu.$state.map { $0?.vpnRunning == true }.removeDuplicates().sink { [weak self] connected in
-            self?.item?.button?.image = Self.statusImage(connected: connected)
-        }
+        iconUpdate = dashboard.menu.$state
+            .map { state -> String in
+                let connected = state?.vpnRunning == true
+                let mode = state?.mode ?? "rule"
+                return connected ? "on:\(mode)" : "off"
+            }
+            .removeDuplicates()
+            .sink { [weak self] token in
+                let connected = token.hasPrefix("on:")
+                let mode = connected ? String(token.dropFirst(3)) : "rule"
+                self?.item?.button?.image = Self.statusImage(connected: connected, mode: mode)
+            }
 
-        let quit = NSMenuItem(title: "Выйти из CustomVPN", action: #selector(quitApplication), keyEquivalent: "q")
-        quit.target = self
-        contextMenu.addItem(quit)
-
+        contextMenu.delegate = self
         popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: NativeDevelopmentView(dashboard: dashboard))
+        popover.delegate = self
+        popover.contentViewController = NSHostingController(rootView: NativeStudioView(dashboard: dashboard, isDetached: false) { [weak self] in
+            self?.openDetachedWindow()
+        })
         popover.contentSize = Self.menuSize
         dashboard.startIfRequested()
     }
 
-    static func statusImage(connected: Bool) -> NSImage? {
-        let name = connected ? "checkmark.rectangle.fill" : "xmark.rectangle"
+    static func statusImage(connected: Bool, mode: String = "rule") -> NSImage? {
+        let name: String
+        if !connected {
+            name = "shield.slash"
+        } else {
+            switch mode {
+            case "global": name = "shield.fill"
+            case "direct": name = "arrow.triangle.branch"
+            default: name = "shield.lefthalf.filled"
+            }
+        }
         let image = NSImage(systemSymbolName: name, accessibilityDescription: "CustomVPN")?
             .withSymbolConfiguration(.init(scale: .large))
         image?.isTemplate = true
@@ -290,14 +308,128 @@ private final class MenuController: NSObject, NSApplicationDelegate {
             NSMenu.popUpContextMenu(contextMenu, with: event, for: button)
             return
         }
+        if let window = detachedWindow, window.isVisible {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
         if popover.isShown { popover.performClose(nil) }
         else {
             dashboard.menu.refresh(opened: true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .maxY)
             popover.contentViewController?.view.window?.makeKey()
+            updateVisibility()
         }
     }
 
+    private func openDetachedWindow() {
+        if popover.isShown { popover.performClose(nil) }
+        if let existing = detachedWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            updateVisibility()
+            return
+        }
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: Self.menuSize),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "CustomVPN"
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.contentViewController = NSHostingController(rootView: NativeStudioView(dashboard: dashboard, isDetached: true))
+        window.setContentSize(Self.menuSize)
+        window.contentMinSize = Self.menuSize
+        window.center()
+        detachedWindow = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        updateVisibility()
+    }
+
+    private func updateVisibility() {
+        let visible = popover.isShown || (detachedWindow?.isVisible == true)
+        dashboard.setUIVisible(visible)
+    }
+
+    func popoverDidShow(_ notification: Notification) { updateVisibility() }
+    func popoverDidClose(_ notification: Notification) { updateVisibility() }
+    func windowWillClose(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in self?.updateVisibility() }
+    }
+
+    // MARK: - Rich Right-Click Menu
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let state = dashboard.menu.state
+        let running = state?.vpnRunning == true
+        let mode = state?.mode ?? "rule"
+
+        let statusTitle = running
+            ? "VPN включён · \(mode == "global" ? "Весь трафик" : mode == "direct" ? "Напрямую" : "По правилам")"
+            : "VPN выключен"
+        let header = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+
+        let toggleItem = NSMenuItem(
+            title: running ? "Выключить VPN" : "Включить VPN",
+            action: #selector(toggleVPNFromMenu),
+            keyEquivalent: ""
+        )
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+
+        menu.addItem(.separator())
+
+        for (id, label) in [("rule", "По правилам"), ("global", "Весь трафик (Global)"), ("direct", "Напрямую (Direct)")] {
+            let item = NSMenuItem(title: label, action: #selector(selectModeFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = id
+            item.state = (mode == id) ? .on : .off
+            menu.addItem(item)
+        }
+
+        menu.addItem(.separator())
+
+        let copyProxy = NSMenuItem(title: "Скопировать proxy для терминала", action: #selector(copyProxyFromMenu), keyEquivalent: "")
+        copyProxy.target = self
+        copyProxy.isEnabled = running
+        menu.addItem(copyProxy)
+
+        let closeAll = NSMenuItem(title: "Закрыть все соединения", action: #selector(closeAllFromMenu), keyEquivalent: "")
+        closeAll.target = self
+        closeAll.isEnabled = running
+        menu.addItem(closeAll)
+
+        let openWin = NSMenuItem(title: "Открыть в отдельном окне", action: #selector(openWindowFromMenu), keyEquivalent: "")
+        openWin.target = self
+        menu.addItem(openWin)
+
+        menu.addItem(.separator())
+
+        let quit = NSMenuItem(title: "Выйти из CustomVPN", action: #selector(quitApplication), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+    }
+
+    @objc private func toggleVPNFromMenu() {
+        let running = dashboard.menu.state?.vpnRunning == true
+        dashboard.quickAction("vpn", value: !running)
+    }
+
+    @objc private func selectModeFromMenu(_ sender: NSMenuItem) {
+        guard let mode = sender.representedObject as? String else { return }
+        dashboard.quickAction("mode", value: mode)
+    }
+
+    @objc private func copyProxyFromMenu() { dashboard.copyTerminalProxy() }
+    @objc private func closeAllFromMenu() { dashboard.closeAllConnections() }
+    @objc private func openWindowFromMenu() { openDetachedWindow() }
     @objc private func quitApplication() { NSApplication.shared.terminate(nil) }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -306,96 +438,5 @@ private final class MenuController: NSObject, NSApplicationDelegate {
             sender.reply(toApplicationShouldTerminate: stopped)
         }
         return .terminateLater
-    }
-}
-
-private struct NativeDevelopmentView: View {
-    @ObservedObject var dashboard: NativeDashboard
-    @State private var draft = ""
-    @State private var webDAV = NativeWebDAV()
-
-    var body: some View {
-        VStack(spacing: 0) {
-            if let editor = dashboard.editor {
-                VStack(alignment: .leading, spacing: 14) {
-                    Button("Назад") { dashboard.editor = nil }.disabled(dashboard.editorBusy)
-                    if editor == .connections {
-                        connectionsView
-                    } else if editor == .webDAV {
-                        Text("Резервная копия WebDAV").font(.headline)
-                        TextField("Адрес сервера", text: $webDAV.uri)
-                        TextField("Имя пользователя", text: $webDAV.user)
-                        SecureField("Пароль", text: $webDAV.password)
-                        TextField("Имя файла", text: $webDAV.fileName)
-                        HStack {
-                            Button("Сохранить") { dashboard.submitWebDAV(webDAV, action: "saveWebDAV") }
-                            Button("Создать копию") { dashboard.submitWebDAV(webDAV, action: "uploadWebDAV") }
-                            Button("Восстановить") { dashboard.submitWebDAV(webDAV, action: "restoreWebDAV") }
-                        }.disabled(dashboard.editorBusy || webDAV.uri.isEmpty)
-                        Spacer()
-                    } else {
-                        if editor == .network {
-                            Text("Параметры подключения").font(.headline)
-                            TextEditor(text: $draft).font(.system(.body, design: .monospaced))
-                        } else {
-                            Text("Добавить профиль").font(.headline)
-                            SecureField("Адрес подписки", text: $draft)
-                            Button("Выбрать YAML…") { dashboard.submitEditor(draft, localFile: true) }.disabled(dashboard.editorBusy)
-                            Spacer()
-                        }
-                        Button(editor == .network ? "Сохранить" : "Загрузить") { dashboard.submitEditor(draft) }
-                            .disabled(dashboard.editorBusy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                    if dashboard.editorBusy { ProgressView().controlSize(.small) }
-                    if let message = dashboard.menu.message { Text(message).foregroundStyle(.secondary) }
-                }
-                .padding(16).frame(width: MenuController.menuSize.width, height: MenuController.menuSize.height)
-            } else {
-                NativeMenuView(model: dashboard.menu)
-            }
-        }
-        .onChange(of: dashboard.editor) { editor in
-            draft = dashboard.editorDraft
-            webDAV = editor == .webDAV ? dashboard.webDAVDraft : NativeWebDAV()
-        }
-    }
-
-    private var connectionsView: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Активные соединения").font(.headline)
-                Spacer()
-                Button("Обновить") { dashboard.refreshConnections() }.disabled(dashboard.editorBusy)
-            }
-            if dashboard.connections.isEmpty {
-                Text("Нет активных соединений").foregroundStyle(.secondary)
-                Spacer()
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(dashboard.connections) { connection in
-                            HStack(alignment: .top) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    let host = connection.metadata.host ?? ""
-                                    Text(host.isEmpty ? connection.metadata.destinationIP ?? "Неизвестный адрес" : host)
-                                        .font(.subheadline.weight(.medium)).lineLimit(1).textSelection(.enabled)
-                                    if let chains = connection.chains, !chains.isEmpty {
-                                        Text(chains.reversed().joined(separator: " → ")).font(.caption).foregroundStyle(.secondary)
-                                    }
-                                    if let received = connection.download, let sent = connection.upload {
-                                        Text("↓ \(ByteCountFormatter.string(fromByteCount: received, countStyle: .file))  ↑ \(ByteCountFormatter.string(fromByteCount: sent, countStyle: .file))")
-                                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                    }
-                                }
-                                Spacer(minLength: 4)
-                                Button { dashboard.refreshConnections(closing: connection.id) } label: { Image(systemName: "xmark") }
-                                    .accessibilityLabel("Закрыть соединение").disabled(dashboard.editorBusy)
-                            }
-                            Divider()
-                        }
-                    }
-                }
-            }
-        }
     }
 }

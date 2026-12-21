@@ -298,13 +298,13 @@ struct NativeMenuView: View {
             if slot.groups.isEmpty { small("В выбранном профиле нет серверов.") }
             ForEach(slot.groups) { g in
                 let checking = s.pingingSlot == slot.id
-                let current = checking ? g.servers.firstIndex { $0.delay == nil } : nil
+                let doneCount = checking ? g.servers.filter { $0.delay != nil }.count : 0
                 VStack(spacing: 7) {
                     heading("Серверы") {
                         if checking || (s.nodeBusy && s.pingingSlot == nil) {
                             ProgressView().controlSize(.small).accessibilityLabel("Проверяю пинг")
-                            if let current, g.servers.count > 1 {
-                                Text("Проверяю \(current + 1) из \(g.servers.count)").font(.system(size: 11)).monospacedDigit()
+                            if checking, g.servers.count > 1 {
+                                Text("Проверено \(doneCount) из \(g.servers.count)").font(.system(size: 11)).monospacedDigit()
                             } else {
                                 small("Проверяю…")
                             }
@@ -313,8 +313,8 @@ struct NativeMenuView: View {
                                 .controlSize(.small).disabled(s.nodeBusy || s.vpnBusy)
                         }
                     }.frame(minHeight: 20)
-                    ForEach(Array(g.servers.enumerated()), id: \.offset) { index, node in
-                        let label = vpnServerLabel(node, checking: index == current)
+                    ForEach(Array(g.servers.enumerated()), id: \.offset) { _, node in
+                        let label = vpnServerLabel(node, checking: checking && node.delay == nil)
                         if s.nodeBusy {
                             label
                         } else {

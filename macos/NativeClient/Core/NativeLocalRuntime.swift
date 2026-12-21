@@ -10,6 +10,7 @@ public actor NativeLocalRuntime {
     private var providerPaths: Set<String> = []
     private var port: UInt16?
     private var tunnelInterface: String?
+    private var currentOutboundInterface: String?
     private var busy = false
     private var closed = false
     private var revision = 0
@@ -35,9 +36,63 @@ public actor NativeLocalRuntime {
         // setupConfig may bind immediately. Prepare a replacement on port zero
         // while the current listener still serves the system proxy.
         let nextPort = try port ?? LoopbackProxy.freePort()
+        let nextProviderPaths = try NativeProviderCache.paths(from: configuration)
+
+        // When keeping the same tunnel mode and outbound interface on a live core,
+        // validate on an unprivileged scratch core first and then reload in-place
+        // so macOS TUN routes never drop during reconfiguration.
+        if let existingEngine = engine,
+           let existingHome = engineHome,
+           let existingPort = port,
+           (tunnelInterface != nil) == useTunnel,
+           currentOutboundInterface == outboundInterface {
+            let scoped = try Self.isolatedConfiguration(configuration, port: existingPort,
+                                                        tunnel: useTunnel, outboundInterface: outboundInterface)
+            let validation = try Self.isolatedConfiguration(configuration, port: 0,
+                                                            tunnel: false, outboundInterface: outboundInterface)
+            try await validateCandidate(
+                validation,
+                selected: selected,
+                providerPaths: nextProviderPaths,
+                sources: [Self.providerFolder(existingHome), providerCache, importedProviderCache].compactMap { $0 }
+            )
+            try Task.checkCancellation()
+            guard !closed, revision == candidateRevision else { throw CancellationError() }
+            let missingProviders = nextProviderPaths.filter {
+                !FileManager.default.fileExists(atPath: Self.providerFolder(existingHome).appendingPathComponent($0).path)
+            }
+            if !missingProviders.isEmpty {
+                try NativeProviderCache.copy(
+                    missingProviders,
+                    from: [providerCache, importedProviderCache].compactMap { $0 },
+                    into: Self.providerFolder(existingHome)
+                )
+            }
+            do {
+                try await existingEngine.configure(scoped, selected: selected)
+                _ = try? await existingEngine.closeConnections()
+                if useTunnel { _ = try? await existingEngine.resetConnections() }
+                let listenerHealthy = await verify(existingPort)
+                let tunnelHealthy: Bool
+                if let iface = tunnelInterface, if_nametoindex(iface) != 0 {
+                    let routes = await Self.tunnelRoutes(until: iface)
+                    tunnelHealthy = routes.contains(iface)
+                } else {
+                    tunnelHealthy = tunnelInterface == nil
+                }
+                if listenerHealthy && tunnelHealthy {
+                    providerPaths = nextProviderPaths
+                    return existingPort
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Fall through to full core replacement if in-place reload failed.
+            }
+        }
+
         let scoped = try Self.isolatedConfiguration(configuration, port: port == nil ? nextPort : 0,
                                                     tunnel: useTunnel, outboundInterface: outboundInterface)
-        let nextProviderPaths = try NativeProviderCache.paths(from: scoped)
         if useTunnel, tunnelInterface == nil, !((await Self.tunnelRoutes()).isEmpty) { throw Failure.otherTunnel }
         let home = try makeHome()
         var candidate: CoreEngine?
@@ -79,6 +134,7 @@ public actor NativeLocalRuntime {
             providerPaths = nextProviderPaths
             port = nextPort
             tunnelInterface = nextInterface
+            currentOutboundInterface = outboundInterface
             await dispose(previous, home: previousHome, saveProviderPaths: previousPaths)
             return nextPort
         } catch {
@@ -127,14 +183,35 @@ public actor NativeLocalRuntime {
         return try await engine.delay(proxy: proxy, url: url)
     }
 
+    public func delays(
+        proxies: [String],
+        url: String,
+        concurrency: Int = 16,
+        onResult: (@Sendable (String, Int?) -> Void)? = nil
+    ) async throws -> [String: Int?] {
+        guard let engine, !busy else { throw Failure.busy }
+        return try await engine.delays(proxies: proxies, url: url, concurrency: concurrency, onResult: onResult)
+    }
+
     public func connections() async throws -> [CoreEngine.Connection] {
         guard let engine, !busy else { return [] }
         return try await engine.connections()
     }
 
+    public func traffic() async throws -> CoreEngine.Traffic {
+        guard let engine, !busy else { return CoreEngine.Traffic(up: 0, down: 0) }
+        return try await engine.traffic()
+    }
+
     public func closeConnection(_ id: String) async throws {
         guard let engine, !busy else { throw Failure.busy }
         try await engine.closeConnection(id)
+    }
+
+    @discardableResult
+    public func closeConnections() async throws -> Bool {
+        guard let engine, !busy else { return false }
+        return try await engine.closeConnections()
     }
 
     public func activePort(checkTunnelRoutes: Bool = true) async -> UInt16? {
@@ -157,6 +234,7 @@ public actor NativeLocalRuntime {
         providerPaths = []
         port = nil
         tunnelInterface = nil
+        currentOutboundInterface = nil
         try? await previous?.setListenersEnabled(false)
         await dispose(previous, home: previousHome, saveProviderPaths: previousProviderPaths)
     }
@@ -168,6 +246,26 @@ public actor NativeLocalRuntime {
 
     private func verify(_ port: UInt16) async -> Bool {
         await Task.detached { LoopbackProxy.confirmsSOCKS(port: port) }.value
+    }
+
+    private func validateCandidate(
+        _ scoped: Data,
+        selected: [String: String],
+        providerPaths: Set<String>,
+        sources: [URL]
+    ) async throws {
+        let home = try makeHome()
+        var candidate: CoreEngine?
+        do {
+            try NativeProviderCache.copy(providerPaths, from: sources, into: Self.providerFolder(home))
+            let engine = try await CoreEngine.launch(executable: executable, homeDirectory: home, existingTunnelCore: false)
+            candidate = engine
+            try await engine.configure(scoped, selected: selected)
+            await dispose(candidate, home: home)
+        } catch {
+            await dispose(candidate, home: home)
+            throw error
+        }
     }
 
     private func dispose(_ engine: CoreEngine?, home: URL?, saveProviderPaths: Set<String> = []) async {
@@ -203,29 +301,43 @@ public actor NativeLocalRuntime {
         config["mixed-port"] = Int(port)
         if tunnel {
             // TUN uses the internal resolver. Never expose a profile's DNS listener on the LAN.
-            if var dns = config["dns"] as? [String: Any], let listen = dns["listen"] as? String, !listen.isEmpty {
-                if let separator = listen.lastIndex(of: ":"), let port = UInt16(listen[listen.index(after: separator)...]) {
-                    dns["listen"] = "127.0.0.1:\(port)"
-                } else {
-                    dns.removeValue(forKey: "listen")
+            if var dns = config["dns"] as? [String: Any] {
+                if let listen = dns["listen"] as? String, !listen.isEmpty {
+                    if let separator = listen.lastIndex(of: ":"), let port = UInt16(listen[listen.index(after: separator)...]) {
+                        dns["listen"] = "127.0.0.1:\(port)"
+                    } else {
+                        dns.removeValue(forKey: "listen")
+                    }
+                }
+                // Let DIRECT flows resolve via macOS system DNS (respecting local & WireGuard resolvers)
+                // when sniffer overrides the destination to the sniffed domain name.
+                if (dns["direct-nameserver"] as? [Any] ?? []).isEmpty {
+                    dns["direct-nameserver"] = ["system://"]
                 }
                 config["dns"] = dns
             }
             var tun = config["tun"] as? [String: Any] ?? [:]
             tun["enable"] = true
             config["tun"] = tun
-            // A LAN resolver may bypass TUN. Match visible HTTP hosts and TLS/QUIC
-            // server names on IP-only flows without changing the destination IP.
+            // A LAN resolver may bypass TUN. Sniff HTTP hosts and TLS/QUIC SNI
+            // and override destination so remote VPN proxies resolve domains in their
+            // own region rather than dialing locally resolved / ISP-steered IPs.
             var sniffer = config["sniffer"] as? [String: Any] ?? [:]
-            if (config["mode"] as? String ?? "rule") == "rule",
+            let mode = config["mode"] as? String ?? "rule"
+            if (mode == "rule" || mode == "global"),
                sniffer["enable"] as? Bool != true,
                (sniffer["sniff"] as? [String: Any] ?? [:]).isEmpty,
                (sniffer["sniffing"] as? [String] ?? []).isEmpty {
                 sniffer["enable"] = true
                 sniffer["parse-pure-ip"] = true
-                sniffer["override-destination"] = false
-                sniffer["force-dns-mapping"] = false
-                sniffer["sniff"] = ["HTTP": ["ports": ["80"]], "TLS": ["ports": ["443"]], "QUIC": ["ports": ["443"]]]
+                sniffer["override-destination"] = true
+                sniffer["force-dns-mapping"] = true
+                sniffer["skip-domain"] = ["Mijia Cloud", "+.push.apple.com", "+.local", "+.lan"]
+                sniffer["sniff"] = [
+                    "HTTP": ["ports": ["80", "8080-8880"]],
+                    "TLS": ["ports": ["443", "8443", "5228"]],
+                    "QUIC": ["ports": ["443", "8443"]],
+                ]
                 config["sniffer"] = sniffer
             }
         } else {

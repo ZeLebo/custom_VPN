@@ -42,9 +42,10 @@ public enum NativeProfilePlanner {
             profile: config, patch: patch, overrideNetworkSettings: app["overrideNetworkSettings"] as? Bool ?? false,
             overrideDNS: legacy["overrideDns"] as? Bool ?? false, routeMode: network["routeMode"] as? String, homeDirectory: home
         )
-        let sites = state.siteRules.map { ["domain": $0.domain, "route": $0.route] }
+        let sites = state.siteRules.filter(\.enabled).map { ["domain": $0.domain, "route": $0.route] }
+        let apps = state.appRules.filter(\.enabled).map { ["app": $0.app, "route": $0.route] }
         config = try NativeRouting.compose(
-            configuration: config, siteRules: sites, appRules: state.appRules.map { ["app": $0.app, "route": $0.route] },
+            configuration: config, siteRules: sites, appRules: apps,
             onlyListed: state.appRulesOnlyListed, zapretAvailable: zapretAvailable, zapretRunning: zapretRunning,
             automatic: automatic, manualRoutes: manualRoutes, dependencies: dictionary(state.siteDependenciesJSON)
         )

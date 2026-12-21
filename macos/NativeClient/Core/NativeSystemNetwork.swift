@@ -311,7 +311,9 @@ public actor NativeSystemNetwork {
         case .bypass:
             guard let proxy, !proxy.bypassDomains.isEmpty else { return original }
             var domains: [String] = []
-            if case .list(let existing) = original[keys[0]] { domains = existing }
+            if case .list(let existing) = original[keys[0]] {
+                domains = existing.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.contains("\0") }
+            }
             var seen = Set(domains)
             domains.append(contentsOf: proxy.bypassDomains.filter { seen.insert($0).inserted })
             return [keys[0]: .list(domains)]

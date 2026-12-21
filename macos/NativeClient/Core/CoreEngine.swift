@@ -30,18 +30,51 @@ public struct CoreEngine: Sendable {
         public let all: [String]?
     }
 
+    public struct Traffic: Decodable, Equatable, Sendable {
+        public let up: Int64
+        public let down: Int64
+
+        public init(up: Int64, down: Int64) {
+            self.up = up
+            self.down = down
+        }
+    }
+
     public struct Connection: Decodable, Identifiable, Sendable {
         public struct Metadata: Decodable, Sendable {
+            public let network: String?
             public let host: String?
             public let destinationIP: String?
+            public let destinationPort: String?
             public let process: String?
+            public let processPath: String?
         }
 
         public let id: String
         public let metadata: Metadata
         public let chains: [String]?
+        public let rule: String?
+        public let rulePayload: String?
         public let upload: Int64?
         public let download: Int64?
+        public let start: String?
+
+        public var displayHost: String {
+            let h = (metadata.host ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !h.isEmpty { return h }
+            let ip = (metadata.destinationIP ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return ip.isEmpty ? "Неизвестный адрес" : ip
+        }
+
+        public var isDirect: Bool {
+            guard let first = chains?.first?.uppercased() else { return false }
+            return first == "DIRECT"
+        }
+
+        public var isRejected: Bool {
+            guard let first = chains?.first?.uppercased() else { return false }
+            return first.hasPrefix("REJECT")
+        }
     }
 
     public static func launch(executable: URL, homeDirectory: URL, existingTunnelCore: Bool = false, parseOnly: Bool = false) async throws -> Self {
@@ -116,14 +149,74 @@ public struct CoreEngine: Sendable {
         return delay > 0 ? delay : nil
     }
 
+    public func delays(
+        proxies: [String],
+        url: String,
+        concurrency: Int = 16,
+        onResult: (@Sendable (String, Int?) -> Void)? = nil
+    ) async throws -> [String: Int?] {
+        guard !proxies.isEmpty else { return [:] }
+        let batchSize = max(1, min(concurrency, 32))
+        var results: [String: Int?] = [:]
+        results.reserveCapacity(proxies.count)
+
+        var start = 0
+        while start < proxies.count {
+            try Task.checkCancellation()
+            let end = min(start + batchSize, proxies.count)
+            let batch = Array(proxies[start..<end])
+            let payloads = try batch.map { name in
+                try Self.json(["proxy-name": name, "test-url": url, "timeout": 4_000])
+            }
+            let responses = try await session.requestBatch(
+                "asyncTestDelay",
+                payloads: payloads,
+                timeout: 10.0
+            ) { index, data in
+                guard index < batch.count else { return }
+                let value = Self.decodeDelay(from: data)
+                onResult?(batch[index], value)
+            }
+            for (index, data) in responses.enumerated() {
+                results[batch[index]] = Self.decodeDelay(from: data)
+            }
+            start = end
+        }
+        return results
+    }
+
+    private static func decodeDelay(from data: Data) -> Int? {
+        guard let reply = try? JSONDecoder().decode(Reply<String>.self, from: data).data,
+              let value = try? JSONDecoder().decode(Delay.self, from: Data(reply.utf8)).value else {
+            return nil
+        }
+        return value > 0 ? value : nil
+    }
+
     public func connections() async throws -> [Connection] {
         let payload: String = try await call("getConnections")
         return try JSONDecoder().decode(ConnectionSnapshot.self, from: Data(payload.utf8)).connections ?? []
     }
 
+    public func traffic() async throws -> Traffic {
+        let payload: String = try await call("getTraffic")
+        guard !payload.isEmpty else { return Traffic(up: 0, down: 0) }
+        return try JSONDecoder().decode(Traffic.self, from: Data(payload.utf8))
+    }
+
     @discardableResult
     public func closeConnection(_ id: String) async throws -> Bool {
         try await call("closeConnection", payload: id)
+    }
+
+    @discardableResult
+    public func closeConnections() async throws -> Bool {
+        try await call("closeConnections")
+    }
+
+    @discardableResult
+    public func resetConnections() async throws -> Bool {
+        try await call("resetConnections")
     }
 
     public func close() async {

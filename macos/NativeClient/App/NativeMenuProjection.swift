@@ -163,7 +163,13 @@ struct NativeMenuProjection {
 
     private func ruleRow(_ rule: [String: Any], key: String) -> [String: Any]? {
         guard let name = rule[key] as? String, let route = rule["route"] as? String else { return nil }
-        return ["id": name, "name": name, "route": route, "target": routeOptions(site: key == "domain").first { $0["id"] == route }?["name"] ?? route]
+        return [
+            "id": name,
+            "name": name,
+            "route": route,
+            "target": routeOptions(site: key == "domain").first { $0["id"] == route }?["name"] ?? route,
+            "enabled": rule["enabled"] as? Bool ?? true,
+        ]
     }
 
     private func runtimeRuleRows() -> [[String: String]] {

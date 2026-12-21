@@ -101,6 +101,8 @@ struct MenuPath: Decodable, Identifiable {
 }
 struct MenuRule: Decodable, Identifiable {
     let id, name, route, target: String
+    let enabled: Bool?
+    var isEnabled: Bool { enabled ?? true }
     fileprivate var displayOrder: Int {
         switch route {
         case "best": return 0

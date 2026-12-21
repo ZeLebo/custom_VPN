@@ -103,6 +103,18 @@ final class NativeZapretControlTests: XCTestCase {
         XCTAssertEqual(lateStatus?.matches(Self.settings), true)
     }
 
+    func testResolveVPNServerIPsFiltersPrivateFakeIPAndPreservesExisting() {
+        let resolved = NativeZapretControl.resolveVPNServerIPs(
+            hosts: ["edge.example.org", "203.0.113.7", "127.0.0.1", "192.168.1.1"],
+            preserving: ["198.51.100.4", "198.18.0.5", "10.0.0.1", "not-an-ip"],
+            lookup: { host in
+                XCTAssertEqual(host, "edge.example.org")
+                return ["198.18.0.22", "198.51.100.9", "172.16.0.5", "203.0.113.7"]
+            }
+        )
+        XCTAssertEqual(resolved, ["198.51.100.4", "198.51.100.9", "203.0.113.7"])
+    }
+
     func testQueuedUpdateWaitsForRejectionThenAppliesStop() async throws {
         let files = try XCTUnwrap(files)
         let firstPoll = expectation(description: "first request published")

@@ -352,6 +352,33 @@ final class NativeProfileStoreTests: XCTestCase {
         let readBack = try NativeProfileStore(directory: fixture.home).load()
         XCTAssertEqual(readBack.subscriptionUpdates, [sub: now])
         XCTAssertEqual(readBack.currentProfileId, local)
+
+        try fixture.store.updateProfile(id: sub, label: "Renamed Sub", url: "https://new.example.invalid/sub")
+        let renamed = try fixture.store.load()
+        XCTAssertEqual(renamed.profiles.first { $0.id == sub }?.label, "Renamed Sub")
+        XCTAssertEqual(renamed.profiles.first { $0.id == sub }?.url, "https://new.example.invalid/sub")
+
+        try fixture.store.setReserve(profileId: sub, enabled: true)
+        try fixture.store.deleteProfile(id: sub)
+        let afterDelete = try fixture.store.load()
+        XCTAssertFalse(afterDelete.profiles.contains { $0.id == sub })
+        XCTAssertFalse(afterDelete.reserveSlot.enabled)
+        XCTAssertNil(afterDelete.reserveSlot.profileId)
+
+        try fixture.store.setSiteRules([
+            .init(domain: "active.example.org", route: "vpn", enabled: true),
+            .init(domain: "paused.example.org", route: "vpn", enabled: false),
+        ])
+        let withDisabled = try fixture.store.load()
+        XCTAssertEqual(withDisabled.siteRules.count, 2)
+        XCTAssertEqual(withDisabled.siteRules.first { $0.domain == "paused.example.org" }?.enabled, false)
+
+        try fixture.store.setSiteRules([
+            .init(domain: "active.example.org", route: "vpn", enabled: true),
+            .init(domain: "paused.example.org", route: "vpn", enabled: true),
+        ])
+        let reEnabled = try fixture.store.load()
+        XCTAssertEqual(reEnabled.siteRules.first { $0.domain == "paused.example.org" }?.enabled, true)
     }
 
     func testReplaceYAMLKeepsInitialProfileStateAndPublishesAtStableURL() throws {

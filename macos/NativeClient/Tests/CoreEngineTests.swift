@@ -59,6 +59,8 @@ final class CoreEngineTests: XCTestCase {
             XCTAssertTrue(connections.isEmpty)
             let closed = try await check.engine.closeConnection("missing")
             XCTAssertFalse(closed)
+            let closedAll = try await check.engine.closeConnections()
+            XCTAssertTrue(closedAll)
             do {
                 try await check.engine.select(proxy: "missing", in: LocalCoreCheck.group)
                 XCTFail("Mihomo must reject a proxy outside the selector")
@@ -104,4 +106,25 @@ final class CoreEngineTests: XCTestCase {
         await check.close()
     }
 
+    func testRealCoreDelaysRunsBatchInParallel() async throws {
+        guard let executable = ProcessInfo.processInfo.environment["CUSTOMVPN_TEST_CORE"] else {
+            throw XCTSkip("Set CUSTOMVPN_TEST_CORE to the non-privileged workspace core")
+        }
+        let check = try await LocalCoreCheck.connect(executable: URL(fileURLWithPath: executable))
+        do {
+            let names = ["missing-1", "missing-2", "missing-3", "missing-4"]
+            let results = try await check.engine.delays(proxies: names, url: "http://127.0.0.1:1/", concurrency: 4)
+            XCTAssertEqual(Set(results.keys), Set(names))
+            for name in names {
+                XCTAssertNil(results[name] ?? nil)
+            }
+            let traffic = try await check.engine.traffic()
+            XCTAssertGreaterThanOrEqual(traffic.up, 0)
+            XCTAssertGreaterThanOrEqual(traffic.down, 0)
+        } catch {
+            await check.close()
+            throw error
+        }
+        await check.close()
+    }
 }

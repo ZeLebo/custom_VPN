@@ -155,6 +155,49 @@ final class CoreSessionTests: XCTestCase {
         await session.close()
     }
 
+    func testBatchRequestsHandleOutOfOrderResponsesAndStreamCallbacks() async throws {
+        let homeDir = try makeHomeDirectory()
+        let executable = try writeScript(named: "fake-core-batch", header: "#!/usr/bin/env python3", body: """
+        import json, socket, sys
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(sys.argv[1])
+
+        buf = b""
+        reqs = []
+        while len(reqs) < 4:
+            chunk = sock.recv(4096)
+            if not chunk:
+                sys.exit(0)
+            buf += chunk
+            while b"\\n" in buf:
+                line, buf = buf.split(b"\\n", 1)
+                reqs.append(json.loads(line.decode("utf-8")))
+
+        # Interleave an unsolicited message and reply in reverse order.
+        sock.sendall((json.dumps({"id": "", "method": "message", "data": "noise"}) + "\\n").encode())
+        for req in reversed(reqs):
+            reply = {"id": req["id"], "method": req["method"], "data": req["data"], "code": 0}
+            sock.sendall((json.dumps(reply) + "\\n").encode())
+        """)
+
+        let session = try await CoreSession.launch(executable: executable, homeDirectory: homeDir)
+        let streamed = LockedList<Int>()
+        let responses = try await session.requestBatch(
+            "asyncTestDelay",
+            payloads: ["p0", "p1", "p2", "p3"],
+            timeout: 2.0
+        ) { index, _ in
+            streamed.append(index)
+        }
+        XCTAssertEqual(responses.count, 4)
+        for (index, data) in responses.enumerated() {
+            XCTAssertEqual(try decodeJSON(data)["data"] as? String, "p\(index)")
+        }
+        XCTAssertEqual(streamed.values, [3, 2, 1, 0])
+        await session.close()
+    }
+
     func testTimeoutOversizeAndDisconnectCleanup() async throws {
         let homeDir = try makeHomeDirectory()
 
@@ -276,5 +319,22 @@ final class CoreSessionTests: XCTestCase {
                 } catch CoreSessionError.invalidExecutable {}
             }
         }
+    }
+}
+
+private final class LockedList<Element>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [Element] = []
+
+    var values: [Element] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
+    }
+
+    func append(_ element: Element) {
+        lock.lock()
+        items.append(element)
+        lock.unlock()
     }
 }

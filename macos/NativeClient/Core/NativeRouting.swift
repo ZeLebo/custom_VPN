@@ -370,7 +370,7 @@ public enum NativeRouting {
         // 3. Inferred site dependencies
         var dependencyRules: [String] = []
         if !dependencyStore.isEmpty {
-            let conflicts = dependencyStore.conflictingHosts(for: parsedSites, reserveEnabled: reserveEnabled)
+            let conflicts = dependencyStore.dependencyConflicts(for: parsedSites, reserveEnabled: reserveEnabled)
             var claimed = Set<String>()
             for site in parsedSites {
                 if site.route == .block { continue }
@@ -392,7 +392,13 @@ public enum NativeRouting {
                 }
                 guard let resolved = target, resolved != "REJECT" else { continue }
                 for host in dependencyStore.hosts(for: site.domain) {
-                    if !isServiceHost(host) && !conflicts.contains(host) && claimed.insert(host).inserted {
+                    guard !isServiceHost(host), !conflicts.unresolved.contains(host) else { continue }
+                    if conflicts.sharedVPN.contains(host) {
+                        if let sharedTarget = reserveEnabled ? Self.bestVpnGroup : mainTarget,
+                           claimed.insert(host).inserted {
+                            appendRule("DOMAIN,\(host)", to: sharedTarget, in: &dependencyRules)
+                        }
+                    } else if claimed.insert(host).inserted {
                         appendRule("DOMAIN,\(host)", to: resolved, in: &dependencyRules)
                     }
                 }
@@ -465,7 +471,7 @@ public enum NativeRouting {
     ) throws -> [String: Any] {
         let parsedSites = try parseSiteRules(siteRules)
         let dependencyStore = DependencyStore(raw: dependencies)
-        let conflicts = dependencyStore.conflictingHosts(for: parsedSites, reserveEnabled: reserveEnabled)
+        let conflicts = dependencyStore.dependencyConflicts(for: parsedSites, reserveEnabled: reserveEnabled)
 
         var inferred: [SiteRule] = []
         var claimedInferred = Set<String>()
@@ -476,12 +482,12 @@ public enum NativeRouting {
                     let coveredBySite = parsedSites.contains {
                         host == $0.domain || host.hasSuffix(".\($0.domain)")
                     }
-                    if !isServiceHost(host)
-                        && !conflicts.contains(host)
-                        && !coveredBySite
-                        && claimedInferred.insert(host).inserted {
-                        inferred.append(SiteRule(domain: host, route: site.route))
-                    }
+                    guard !isServiceHost(host),
+                          !conflicts.unresolved.contains(host),
+                          !coveredBySite,
+                          claimedInferred.insert(host).inserted else { continue }
+                    let route: SiteRoute = conflicts.sharedVPN.contains(host) ? .vpn : site.route
+                    inferred.append(SiteRule(domain: host, route: route))
                 }
             }
         }
@@ -618,6 +624,95 @@ public enum NativeRouting {
 
     public static func zapretGroup(forDomain domain: String) -> String {
         service(for: domain)?.group ?? "Zapret \(domain)"
+    }
+
+    public static func proxyServers(from configuration: [String: Any]) -> [String] {
+        let excludedTypes: Set<String> = ["direct", "reject", "reject-drop", "pass", "compatible"]
+        var seen = Set<String>()
+        var servers: [String] = []
+        for case let proxy as [String: Any] in configuration["proxies"] as? [Any] ?? [] {
+            let type = (proxy["type"] as? String ?? "").lowercased()
+            if excludedTypes.contains(type) { continue }
+            guard let raw = proxy["server"] as? String else { continue }
+            let host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !host.isEmpty, host != "localhost", !host.hasPrefix("127."), host != "::1",
+                  seen.insert(host).inserted else { continue }
+            servers.append(host)
+        }
+        return servers
+    }
+
+    public struct RuleMatch: Equatable, Sendable {
+        public let ruleType: String
+        public let pattern: String
+        public let target: String
+    }
+
+    /// Evaluates compiled Mihomo rules against a domain or process query for instant UI diagnostics.
+    public static func matchRule(query rawQuery: String, in rules: [String], mode: String = "rule") -> RuleMatch? {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if mode == "direct" {
+            return RuleMatch(ruleType: "MODE", pattern: "Direct", target: "DIRECT")
+        }
+        if mode == "global" {
+            return RuleMatch(ruleType: "MODE", pattern: "Global", target: "GLOBAL")
+        }
+        let host = (try? normalizeSiteDomain(trimmed)) ?? trimmed.lowercased()
+        let processLower = trimmed.lowercased()
+
+        for rule in rules {
+            let parts = rule.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 2 else { continue }
+            let kind = parts[0].trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            if kind == "MATCH" {
+                return RuleMatch(ruleType: "MATCH", pattern: "*", target: parts[1].trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            guard parts.count >= 3 else { continue }
+            let payload = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            let target = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
+            switch kind {
+            case "DOMAIN":
+                if host == payload.lowercased() {
+                    return RuleMatch(ruleType: kind, pattern: payload, target: target)
+                }
+            case "DOMAIN-SUFFIX":
+                let suffix = payload.lowercased()
+                if host == suffix || host.hasSuffix("." + suffix) {
+                    return RuleMatch(ruleType: kind, pattern: payload, target: target)
+                }
+            case "DOMAIN-KEYWORD":
+                if host.contains(payload.lowercased()) {
+                    return RuleMatch(ruleType: kind, pattern: payload, target: target)
+                }
+            case "PROCESS-NAME":
+                if processLower == payload.lowercased() {
+                    return RuleMatch(ruleType: kind, pattern: payload, target: target)
+                }
+            case "PROCESS-NAME-WILDCARD":
+                if wildcardMatches(processLower, pattern: payload.lowercased()) {
+                    return RuleMatch(ruleType: kind, pattern: payload, target: target)
+                }
+            case "PROCESS-PATH":
+                if processLower == payload.lowercased() {
+                    return RuleMatch(ruleType: kind, pattern: payload, target: target)
+                }
+            case "PROCESS-PATH-WILDCARD":
+                if wildcardMatches(processLower, pattern: payload.lowercased()) {
+                    return RuleMatch(ruleType: kind, pattern: payload, target: target)
+                }
+            default:
+                continue
+            }
+        }
+        return nil
+    }
+
+    private static func wildcardMatches(_ text: String, pattern: String) -> Bool {
+        let escaped = NSRegularExpression.escapedPattern(for: pattern)
+            .replacingOccurrences(of: "\\*", with: ".*")
+            .replacingOccurrences(of: "\\?", with: ".")
+        return text.range(of: "^\(escaped)$", options: .regularExpression) != nil
     }
 
     // MARK: - Private Helpers
@@ -967,36 +1062,54 @@ public enum NativeRouting {
             return sanitized.string
         }
 
-        func conflictingHosts(for sites: [SiteRule], reserveEnabled: Bool) -> Set<String> {
+        struct DependencyConflicts {
+            let unresolved: Set<String>
+            let sharedVPN: Set<String>
+        }
+
+        func dependencyConflicts(for sites: [SiteRule], reserveEnabled: Bool) -> DependencyConflicts {
             var claims: [String: Set<String>] = [:]
+            var hasNonVPNClaim: [String: Bool] = [:]
             for site in sites {
                 if site.route == .block || (!reserveEnabled && site.route == .reserve) {
                     continue
                 }
                 let claimKey: String
+                let isVPNOnly: Bool
                 switch site.route {
                 case .best:
                     claimKey = reserveEnabled ? "best:\(site.domain)" : "vpn"
+                    isVPNOnly = true
+                case .vpn, .reserve:
+                    claimKey = site.route.rawValue
+                    isVPNOnly = true
                 case .zapret:
                     claimKey = "zapret:\(site.domain)"
-                default:
+                    isVPNOnly = false
+                case .direct, .block:
                     claimKey = site.route.rawValue
+                    isVPNOnly = false
                 }
                 for host in hosts(for: site.domain) {
                     claims[host, default: []].insert(claimKey)
+                    if !isVPNOnly { hasNonVPNClaim[host] = true }
                 }
             }
 
-            var conflicts = Set<String>()
+            var unresolved = Set<String>()
+            var sharedVPN = Set<String>()
             for (host, routes) in claims where routes.count > 1 {
                 let coveredByExplicit = sites.contains {
                     host == $0.domain || host.hasSuffix(".\($0.domain)")
                 }
-                if !coveredByExplicit {
-                    conflicts.insert(host)
+                guard !coveredByExplicit else { continue }
+                if hasNonVPNClaim[host] == true {
+                    unresolved.insert(host)
+                } else {
+                    sharedVPN.insert(host)
                 }
             }
-            return conflicts
+            return DependencyConflicts(unresolved: unresolved, sharedVPN: sharedVPN)
         }
     }
 }
