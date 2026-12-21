@@ -73,8 +73,8 @@ public enum WireGuardBypass {
 
         init?(_ ip: String, _ subnet: String) {
             guard let ip = Self.parse(ip), let mask = Self.parse(subnet) else { return nil }
-            // A default route must never become an exception for the whole Internet.
-            guard mask != 0, (~mask).leadingZeroBitCount == mask.nonzeroBitCount else { return nil }
+            // Never bypass the whole Internet (/0) or split full-tunnel halves (0.0.0.0/1, 128.0.0.0/1).
+            guard mask.nonzeroBitCount > 1, (~mask).leadingZeroBitCount == mask.nonzeroBitCount else { return nil }
             self.mask = mask
             address = ip & mask
             let base = [24, 16, 8, 0].map { [address] in String((address >> $0) & 255) }.joined(separator: ".")

@@ -65,6 +65,7 @@ public actor CoreSession {
     private let defaultRequestTimeout: TimeInterval
     private let jsonEncoder: JSONEncoder
     private var isRequestInFlight = false
+    private var waiters: [QueueWaiter] = []
     private var isClosed = false
     private var cleanupTask: Task<Void, Never>?
 
@@ -171,10 +172,9 @@ public actor CoreSession {
         _ method: String,
         payloads: [String],
         timeout: TimeInterval? = nil,
-        onResult: (@Sendable (Int, Data) -> Void)? = nil
-    ) async throws -> [Data] {
+        onResult: (@Sendable (Int, Result<Data, CoreSessionError>) -> Void)? = nil
+    ) async throws -> [Result<Data, CoreSessionError>] {
         guard !isClosed else { throw CoreSessionError.closed }
-        guard !isRequestInFlight else { throw CoreSessionError.requestInFlight }
         guard !method.isEmpty else { throw CoreSessionError.invalidRequest("Method must not be empty") }
         guard !payloads.isEmpty else { return [] }
         try Task.checkCancellation()
@@ -193,8 +193,10 @@ public actor CoreSession {
             }
         }
 
-        isRequestInFlight = true
-        defer { isRequestInFlight = false }
+        try await acquireTurn()
+        defer { releaseTurn() }
+        guard !isClosed else { throw CoreSessionError.closed }
+        try Task.checkCancellation()
 
         do {
             return try await resources.transport.performBatchRPC(
@@ -203,12 +205,16 @@ public actor CoreSession {
                 timeout: boundedTimeout,
                 onResult: onResult
             )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let rpcError as CoreSessionError {
-            if case .rpcFailed = rpcError {
+            switch rpcError {
+            case .rpcFailed, .invalidRequest, .closed:
+                throw rpcError
+            default:
+                await close()
                 throw rpcError
             }
-            await close()
-            throw rpcError
         } catch {
             await close()
             throw error
@@ -217,7 +223,6 @@ public actor CoreSession {
 
     internal func request(_ method: String, payload: String? = nil, timeout: TimeInterval) async throws -> Data {
         guard !isClosed else { throw CoreSessionError.closed }
-        guard !isRequestInFlight else { throw CoreSessionError.requestInFlight }
         guard !method.isEmpty else { throw CoreSessionError.invalidRequest("Method must not be empty") }
         try Task.checkCancellation()
 
@@ -231,8 +236,10 @@ public actor CoreSession {
             throw CoreSessionError.invalidRequest("Failed to encode request: \(error.localizedDescription)")
         }
 
-        isRequestInFlight = true
-        defer { isRequestInFlight = false }
+        try await acquireTurn()
+        defer { releaseTurn() }
+        guard !isClosed else { throw CoreSessionError.closed }
+        try Task.checkCancellation()
 
         do {
             return try await resources.transport.performRPC(
@@ -241,12 +248,16 @@ public actor CoreSession {
                 expectedMethod: method,
                 timeout: boundedTimeout
             )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let rpcError as CoreSessionError {
-            if case .rpcFailed = rpcError {
+            switch rpcError {
+            case .rpcFailed, .invalidRequest, .closed:
+                throw rpcError
+            default:
+                await close()
                 throw rpcError
             }
-            await close()
-            throw rpcError
         } catch {
             await close()
             throw error
@@ -255,10 +266,53 @@ public actor CoreSession {
 
     public func close() async {
         isClosed = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume(with: .failure(CoreSessionError.closed))
+        }
         if cleanupTask == nil {
             cleanupTask = Task.detached { [resources] in await resources.closeAsync() }
         }
         await cleanupTask?.value
+    }
+
+    private func acquireTurn() async throws {
+        guard !isClosed else { throw CoreSessionError.closed }
+        try Task.checkCancellation()
+        if !isRequestInFlight {
+            isRequestInFlight = true
+            return
+        }
+        let waiter = QueueWaiter()
+        waiters.append(waiter)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                waiter.install(cont)
+            }
+        } onCancel: {
+            if waiter.resume(with: .failure(CancellationError())) {
+                Task { await self.pruneWaiter(id: waiter.id) }
+            }
+        }
+    }
+
+    private func releaseTurn() {
+        while !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            if isClosed {
+                next.resume(with: .failure(CoreSessionError.closed))
+                continue
+            }
+            if next.resume(with: .success(())) {
+                return
+            }
+        }
+        isRequestInFlight = false
+    }
+
+    private func pruneWaiter(id: UUID) {
+        waiters.removeAll { $0.id == id }
     }
 
     private static func clampTimeout(_ value: TimeInterval) -> TimeInterval {
@@ -433,6 +487,45 @@ private final class AtomicFlag: @unchecked Sendable {
     func set() { lock.lock(); flag = true; lock.unlock() }
 }
 
+private final class QueueWaiter: @unchecked Sendable {
+    let id = UUID()
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, any Error>?
+    private var settled = false
+    private var earlyResult: Result<Void, any Error>?
+
+    func install(_ continuation: CheckedContinuation<Void, any Error>) {
+        lock.lock()
+        if let earlyResult {
+            settled = true
+            lock.unlock()
+            continuation.resume(with: earlyResult)
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    @discardableResult
+    func resume(with result: Result<Void, any Error>) -> Bool {
+        lock.lock()
+        guard !settled else {
+            lock.unlock()
+            return false
+        }
+        settled = true
+        if let continuation = self.continuation {
+            self.continuation = nil
+            lock.unlock()
+            continuation.resume(with: result)
+            return true
+        }
+        earlyResult = result
+        lock.unlock()
+        return true
+    }
+}
+
 private final class ProcessBox: @unchecked Sendable {
     let process: Process
     init(_ process: Process) { self.process = process }
@@ -475,15 +568,25 @@ private final class SessionResources: @unchecked Sendable {
         guard process.isRunning else { return }
         let pid = process.processIdentifier
         process.terminate()
-        let deadline = Date().addingTimeInterval(max(0, gracePeriod))
-        while process.isRunning && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
+        await waitForExit(process, timeout: max(0, gracePeriod))
         if process.isRunning && pid > 0 {
             _ = Darwin.kill(pid, SIGKILL)
-            let killDeadline = Date().addingTimeInterval(1.0)
-            while process.isRunning && Date() < killDeadline {
-                try? await Task.sleep(nanoseconds: 10_000_000)
+            await waitForExit(process, timeout: 1.0)
+        }
+    }
+
+    private static func waitForExit(_ process: Process, timeout: TimeInterval) async {
+        let deadline = ProcessInfo.processInfo.systemUptime + max(0, timeout)
+        while process.isRunning {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { break }
+            let delayNs = Int((min(remaining, 0.01) * 1_000_000_000).rounded(.up))
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global(qos: .utility).asyncAfter(
+                    deadline: .now() + .nanoseconds(max(1, delayNs))
+                ) {
+                    cont.resume()
+                }
             }
         }
     }
@@ -496,12 +599,16 @@ private final class SerialSocketWorker: @unchecked Sendable {
         let code: Int?
     }
 
+    private static let maxAbandonedIDs = 1024
+    private static let abandonedTTL: TimeInterval = 120.0
+
     private let queue = DispatchQueue(label: "NativeCore.CoreSession.io")
     private let fdLock = NSLock()
     private var fd: Int32
     private let maxFrameBytes: Int
     private let closedFlag = AtomicFlag()
     private var readBuffer = Data()
+    private var abandonedIDs: [String: TimeInterval] = [:]
 
     init(fd: Int32, maxFrameBytes: Int) {
         self.fd = fd
@@ -533,7 +640,6 @@ private final class SerialSocketWorker: @unchecked Sendable {
             }
         } onCancel: {
             cancelFlag.set()
-            self.shutdownSocket()
         }
     }
 
@@ -541,8 +647,8 @@ private final class SerialSocketWorker: @unchecked Sendable {
         items: [(id: String, frame: Data)],
         expectedMethod: String,
         timeout: TimeInterval,
-        onResult: (@Sendable (Int, Data) -> Void)?
-    ) async throws -> [Data] {
+        onResult: (@Sendable (Int, Result<Data, CoreSessionError>) -> Void)?
+    ) async throws -> [Result<Data, CoreSessionError>] {
         let cancelFlag = AtomicFlag()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
@@ -563,7 +669,6 @@ private final class SerialSocketWorker: @unchecked Sendable {
             }
         } onCancel: {
             cancelFlag.set()
-            self.shutdownSocket()
         }
     }
 
@@ -598,6 +703,32 @@ private final class SerialSocketWorker: @unchecked Sendable {
         if current >= 0 { Darwin.close(current) }
     }
 
+    private func markAbandoned(_ id: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        abandonedIDs[id] = now
+        pruneAbandonedIfNeeded(now: now)
+    }
+
+    private func markAbandoned<S: Sequence>(_ ids: S) where S.Element == String {
+        let now = ProcessInfo.processInfo.systemUptime
+        for id in ids {
+            abandonedIDs[id] = now
+        }
+        pruneAbandonedIfNeeded(now: now)
+    }
+
+    private func pruneAbandonedIfNeeded(now: TimeInterval) {
+        guard abandonedIDs.count > Self.maxAbandonedIDs else { return }
+        abandonedIDs = abandonedIDs.filter { now - $0.value < Self.abandonedTTL }
+        if abandonedIDs.count > Self.maxAbandonedIDs {
+            let excess = abandonedIDs.count - Self.maxAbandonedIDs
+            let oldest = abandonedIDs.sorted { $0.value < $1.value }.prefix(excess)
+            for (key, _) in oldest {
+                abandonedIDs.removeValue(forKey: key)
+            }
+        }
+    }
+
     private func runRPCSync(
         frame: Data,
         expectedID: String,
@@ -610,36 +741,44 @@ private final class SerialSocketWorker: @unchecked Sendable {
         try writeAll(frame, method: expectedMethod, timeout: timeout, deadline: deadline, cancelFlag: cancelFlag)
 
         let decoder = JSONDecoder()
-        while true {
-            let line = try readLine(method: expectedMethod, timeout: timeout, deadline: deadline, cancelFlag: cancelFlag)
-            guard !line.isEmpty, String(bytes: line, encoding: .utf8) != nil else {
-                throw CoreSessionError.invalidResponse("Empty or invalid UTF-8 frame")
+        do {
+            while true {
+                let line = try readLine(method: expectedMethod, timeout: timeout, deadline: deadline, cancelFlag: cancelFlag)
+                guard !line.isEmpty, String(bytes: line, encoding: .utf8) != nil else {
+                    throw CoreSessionError.invalidResponse("Empty or invalid UTF-8 frame")
+                }
+                let envelope: ResponseEnvelope
+                do {
+                    envelope = try decoder.decode(ResponseEnvelope.self, from: line)
+                } catch {
+                    throw CoreSessionError.invalidResponse("Malformed JSON: \(error.localizedDescription)")
+                }
+                if let id = envelope.id, abandonedIDs.removeValue(forKey: id) != nil {
+                    continue
+                }
+                guard let method = envelope.method, !method.isEmpty else {
+                    throw CoreSessionError.invalidResponse("Missing response method")
+                }
+                if method == "message" && (envelope.id == nil || envelope.id == "" || envelope.id != expectedID) {
+                    continue
+                }
+                guard envelope.id == expectedID else {
+                    throw CoreSessionError.invalidResponse("Response id '\(envelope.id ?? "")' did not match '\(expectedID)'")
+                }
+                guard method == expectedMethod else {
+                    throw CoreSessionError.invalidResponse("Response method '\(method)' did not match '\(expectedMethod)'")
+                }
+                guard let code = envelope.code else {
+                    throw CoreSessionError.invalidResponse("Response missing integer code")
+                }
+                if code != 0 {
+                    throw CoreSessionError.rpcFailed(method: method, code: code, response: line)
+                }
+                return line
             }
-            let envelope: ResponseEnvelope
-            do {
-                envelope = try decoder.decode(ResponseEnvelope.self, from: line)
-            } catch {
-                throw CoreSessionError.invalidResponse("Malformed JSON: \(error.localizedDescription)")
-            }
-            guard let method = envelope.method, !method.isEmpty else {
-                throw CoreSessionError.invalidResponse("Missing response method")
-            }
-            if method == "message" && (envelope.id == nil || envelope.id == "" || envelope.id != expectedID) {
-                continue
-            }
-            guard envelope.id == expectedID else {
-                throw CoreSessionError.invalidResponse("Response id '\(envelope.id ?? "")' did not match '\(expectedID)'")
-            }
-            guard method == expectedMethod else {
-                throw CoreSessionError.invalidResponse("Response method '\(method)' did not match '\(expectedMethod)'")
-            }
-            guard let code = envelope.code else {
-                throw CoreSessionError.invalidResponse("Response missing integer code")
-            }
-            if code != 0 {
-                throw CoreSessionError.rpcFailed(method: method, code: code, response: line)
-            }
-            return line
+        } catch is CancellationError {
+            markAbandoned(expectedID)
+            throw CancellationError()
         }
     }
 
@@ -648,58 +787,75 @@ private final class SerialSocketWorker: @unchecked Sendable {
         expectedMethod: String,
         timeout: TimeInterval,
         cancelFlag: AtomicFlag,
-        onResult: (@Sendable (Int, Data) -> Void)?
-    ) throws -> [Data] {
+        onResult: (@Sendable (Int, Result<Data, CoreSessionError>) -> Void)?
+    ) throws -> [Result<Data, CoreSessionError>] {
         guard !closedFlag.value, fd >= 0 else { throw CoreSessionError.closed }
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         var pending: [String: Int] = [:]
         pending.reserveCapacity(items.count)
-        for (index, item) in items.enumerated() {
-            pending[item.id] = index
-            try writeAll(item.frame, method: expectedMethod, timeout: timeout, deadline: deadline, cancelFlag: cancelFlag)
-        }
 
-        var results = Array(repeating: Data(), count: items.count)
-        let decoder = JSONDecoder()
-        while !pending.isEmpty {
-            let line = try readLine(method: expectedMethod, timeout: timeout, deadline: deadline, cancelFlag: cancelFlag)
-            guard !line.isEmpty, String(bytes: line, encoding: .utf8) != nil else {
-                throw CoreSessionError.invalidResponse("Empty or invalid UTF-8 frame")
+        do {
+            for (index, item) in items.enumerated() {
+                try writeAll(item.frame, method: expectedMethod, timeout: timeout, deadline: deadline, cancelFlag: cancelFlag)
+                pending[item.id] = index
             }
-            let envelope: ResponseEnvelope
-            do {
-                envelope = try decoder.decode(ResponseEnvelope.self, from: line)
-            } catch {
-                throw CoreSessionError.invalidResponse("Malformed JSON: \(error.localizedDescription)")
+
+            var results: [Result<Data, CoreSessionError>?] = Array(repeating: nil, count: items.count)
+            let decoder = JSONDecoder()
+            while !pending.isEmpty {
+                let line = try readLine(method: expectedMethod, timeout: timeout, deadline: deadline, cancelFlag: cancelFlag)
+                guard !line.isEmpty, String(bytes: line, encoding: .utf8) != nil else {
+                    throw CoreSessionError.invalidResponse("Empty or invalid UTF-8 frame")
+                }
+                let envelope: ResponseEnvelope
+                do {
+                    envelope = try decoder.decode(ResponseEnvelope.self, from: line)
+                } catch {
+                    throw CoreSessionError.invalidResponse("Malformed JSON: \(error.localizedDescription)")
+                }
+                if let id = envelope.id, abandonedIDs.removeValue(forKey: id) != nil {
+                    continue
+                }
+                guard let method = envelope.method, !method.isEmpty else {
+                    throw CoreSessionError.invalidResponse("Missing response method")
+                }
+                if method == "message" && (envelope.id == nil || envelope.id == "" || pending[envelope.id ?? ""] == nil) {
+                    continue
+                }
+                guard let id = envelope.id, let index = pending.removeValue(forKey: id) else {
+                    throw CoreSessionError.invalidResponse("Unexpected batch response id '\(envelope.id ?? "")'")
+                }
+                guard method == expectedMethod else {
+                    throw CoreSessionError.invalidResponse("Response method '\(method)' did not match '\(expectedMethod)'")
+                }
+                guard let code = envelope.code else {
+                    throw CoreSessionError.invalidResponse("Response missing integer code")
+                }
+                let outcome: Result<Data, CoreSessionError>
+                if code != 0 {
+                    outcome = .failure(.rpcFailed(method: method, code: code, response: line))
+                } else {
+                    outcome = .success(line)
+                }
+                results[index] = outcome
+                onResult?(index, outcome)
             }
-            guard let method = envelope.method, !method.isEmpty else {
-                throw CoreSessionError.invalidResponse("Missing response method")
+            return results.map { $0 ?? .failure(.invalidResponse("Missing batch response")) }
+        } catch is CancellationError {
+            if !pending.isEmpty {
+                markAbandoned(pending.keys)
             }
-            if method == "message" && (envelope.id == nil || envelope.id == "" || pending[envelope.id ?? ""] == nil) {
-                continue
-            }
-            guard let id = envelope.id, let index = pending.removeValue(forKey: id) else {
-                throw CoreSessionError.invalidResponse("Unexpected batch response id '\(envelope.id ?? "")'")
-            }
-            guard method == expectedMethod else {
-                throw CoreSessionError.invalidResponse("Response method '\(method)' did not match '\(expectedMethod)'")
-            }
-            guard let code = envelope.code else {
-                throw CoreSessionError.invalidResponse("Response missing integer code")
-            }
-            if code != 0 {
-                throw CoreSessionError.rpcFailed(method: method, code: code, response: line)
-            }
-            results[index] = line
-            onResult?(index, line)
+            throw CancellationError()
         }
-        return results
     }
 
     private func writeAll(_ data: Data, method: String, timeout: TimeInterval, deadline: TimeInterval, cancelFlag: AtomicFlag) throws {
         var offset = 0
         while offset < data.count {
-            try checkDeadline(deadline, method: method, timeout: timeout, cancelFlag: cancelFlag)
+            // Once bytes of a frame are written, finish writing the full frame so cancellation
+            // never leaves a half-written JSON line on the Unix stream socket.
+            let activeCancelFlag: AtomicFlag? = offset == 0 ? cancelFlag : nil
+            try checkDeadline(deadline, method: method, timeout: timeout, cancelFlag: activeCancelFlag)
             let written: Int = data.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return 0 }
                 return Darwin.write(fd, base.advanced(by: offset), data.count - offset)
@@ -708,13 +864,17 @@ private final class SerialSocketWorker: @unchecked Sendable {
                 offset += written
                 continue
             }
-            if written == 0 { throw CoreSessionError.disconnected("Write returned 0 bytes") }
+            if written == 0 {
+                if closedFlag.value { throw CoreSessionError.closed }
+                throw CoreSessionError.disconnected("Write returned 0 bytes")
+            }
             let err = errno
             if err == EINTR { continue }
             if err == EAGAIN || err == EWOULDBLOCK {
-                try waitPoll(events: Int16(POLLOUT), method: method, timeout: timeout, deadline: deadline, cancelFlag: cancelFlag)
+                try waitPoll(events: Int16(POLLOUT), method: method, timeout: timeout, deadline: deadline, cancelFlag: activeCancelFlag)
                 continue
             }
+            if closedFlag.value { throw CoreSessionError.closed }
             throw CoreSessionError.disconnected("Write failed: \(posixError(err))")
         }
     }
@@ -729,13 +889,17 @@ private final class SerialSocketWorker: @unchecked Sendable {
                 readBuffer.append(chunk, count: bytesRead)
                 continue
             }
-            if bytesRead == 0 { throw CoreSessionError.disconnected(nil) }
+            if bytesRead == 0 {
+                if closedFlag.value { throw CoreSessionError.closed }
+                throw CoreSessionError.disconnected(nil)
+            }
             let err = errno
             if err == EINTR { continue }
             if err == EAGAIN || err == EWOULDBLOCK {
                 try waitPoll(events: Int16(POLLIN), method: method, timeout: timeout, deadline: deadline, cancelFlag: cancelFlag)
                 continue
             }
+            if closedFlag.value { throw CoreSessionError.closed }
             throw CoreSessionError.disconnected("Read failed: \(posixError(err))")
         }
     }
@@ -763,28 +927,29 @@ private final class SerialSocketWorker: @unchecked Sendable {
         return nil
     }
 
-    private func waitPoll(events: Int16, method: String, timeout: TimeInterval, deadline: TimeInterval, cancelFlag: AtomicFlag) throws {
+    private func waitPoll(events: Int16, method: String, timeout: TimeInterval, deadline: TimeInterval, cancelFlag: AtomicFlag?) throws {
         try checkState(cancelFlag: cancelFlag)
         let remainingMs = Int32(((deadline - ProcessInfo.processInfo.systemUptime) * 1000.0).rounded(.up))
         guard remainingMs > 0 else {
             throw CoreSessionError.requestTimedOut(method: method, timeout: timeout)
         }
         var pfd = pollfd(fd: fd, events: events, revents: 0)
-        let rc = Darwin.poll(&pfd, 1, min(remainingMs, 50))
+        let rc = Darwin.poll(&pfd, 1, min(remainingMs, 20))
         if rc < 0 && errno != EINTR {
+            if closedFlag.value { throw CoreSessionError.closed }
             throw CoreSessionError.disconnected("poll() failed: \(posixError(errno))")
         }
     }
 
-    private func checkDeadline(_ deadline: TimeInterval, method: String, timeout: TimeInterval, cancelFlag: AtomicFlag) throws {
+    private func checkDeadline(_ deadline: TimeInterval, method: String, timeout: TimeInterval, cancelFlag: AtomicFlag?) throws {
         try checkState(cancelFlag: cancelFlag)
         guard ProcessInfo.processInfo.systemUptime < deadline else {
             throw CoreSessionError.requestTimedOut(method: method, timeout: timeout)
         }
     }
 
-    private func checkState(cancelFlag: AtomicFlag) throws {
-        if cancelFlag.value { throw CancellationError() }
+    private func checkState(cancelFlag: AtomicFlag?) throws {
         if closedFlag.value || fd < 0 { throw CoreSessionError.closed }
+        if cancelFlag?.value == true { throw CancellationError() }
     }
 }

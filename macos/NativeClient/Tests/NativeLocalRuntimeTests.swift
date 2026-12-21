@@ -1,8 +1,194 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import NativeCore
 
 final class NativeLocalRuntimeTests: XCTestCase {
+    func testStopDuringInPlaceConfigureDoesNotFallThroughToFullReplacement() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("RuntimeStopTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let launchesFile = root.appendingPathComponent("launches.log")
+        let listenersFile = root.appendingPathComponent("listeners.log")
+        let inPlaceStarted = root.appendingPathComponent("inplace-started.marker")
+        let releaseInPlace = root.appendingPathComponent("inplace-release.marker")
+        let executable = root.appendingPathComponent("fake-runtime-core")
+        let script = """
+        #!/usr/bin/env python3
+        import json, os, socket, sys, time
+
+        with open("\(launchesFile.path)", "a") as f:
+            f.write(f"{os.getpid()}\\n")
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(sys.argv[1])
+
+        buf = b""
+        while True:
+            while b"\\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    sys.exit(0)
+                buf += chunk
+            line, buf = buf.split(b"\\n", 1)
+            req = json.loads(line.decode("utf-8"))
+            method = req["method"]
+            if method == "initClash":
+                reply = {"id": req["id"], "method": method, "data": True, "code": 0}
+            elif method == "setupConfig":
+                payload = json.loads(req["data"])
+                cfg = payload["config"]
+                if cfg.get("mixed-port", 0) != 0 and cfg.get("test-tag") == "slow-in-place":
+                    open("\(inPlaceStarted.path)", "w").close()
+                    deadline = time.monotonic() + 3.0
+                    while not os.path.exists("\(releaseInPlace.path)") and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    # Return an error to ensure replace() does not fall through to full replacement after stop().
+                    reply = {"id": req["id"], "method": method, "data": "in-place failed", "code": 0}
+                else:
+                    reply = {"id": req["id"], "method": method, "data": "", "code": 0}
+            elif method == "startListener":
+                with open("\(listenersFile.path)", "a") as f:
+                    f.write("start\\n")
+                reply = {"id": req["id"], "method": method, "data": True, "code": 0}
+            elif method in ("stopListener", "closeConnections", "resetConnections"):
+                reply = {"id": req["id"], "method": method, "data": True, "code": 0}
+            else:
+                reply = {"id": req["id"], "method": method, "data": "", "code": 0}
+            sock.sendall((json.dumps(reply) + "\\n").encode("utf-8"))
+        """
+        try Data(script.utf8).write(to: executable)
+        XCTAssertEqual(Darwin.chmod(executable.path, mode_t(0o700)), 0)
+
+        let runtime = NativeLocalRuntime(
+            executable: executable,
+            directory: root.appendingPathComponent("runs", isDirectory: true),
+            tunnelRoutesProvider: { _ in [] },
+            verifyPortProvider: { _ in true },
+            useVerifiedTunnelCore: false,
+            tunnelPollIntervalNs: 10_000_000
+        )
+
+        let first = Data(#"{"mode":"rule","rule":["MATCH,REJECT"]}"#.utf8)
+        let second = Data(#"{"mode":"rule","test-tag":"slow-in-place","rule":["MATCH,REJECT"]}"#.utf8)
+        _ = try await runtime.replace(configuration: first)
+
+        let replaceTask = Task {
+            try await runtime.replace(configuration: second)
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + 3.0
+        while !FileManager.default.fileExists(atPath: inPlaceStarted.path) {
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                XCTFail("Timed out waiting for in-place configure to start")
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let stopTask = Task { await runtime.stop() }
+        try await Task.sleep(nanoseconds: 40_000_000)
+        FileManager.default.createFile(atPath: releaseInPlace.path, contents: Data())
+        await stopTask.value
+        do {
+            _ = try await replaceTask.value
+            XCTFail("Expected replace to abort after stop()")
+        } catch {}
+
+        let launchLines = ((try? String(contentsOf: launchesFile, encoding: .utf8)) ?? "")
+            .split(whereSeparator: \.isNewline)
+        let listenerLines = ((try? String(contentsOf: listenersFile, encoding: .utf8)) ?? "")
+            .split(whereSeparator: \.isNewline)
+        // Only initial core (1) + scratch validator (2); never a 3rd core for full replacement.
+        XCTAssertEqual(launchLines.count, 2)
+        // Only the initial startListener; never started after stop().
+        XCTAssertEqual(listenerLines.count, 1)
+        let active = await runtime.activePort()
+        XCTAssertNil(active)
+        await runtime.shutdown()
+    }
+
+    func testTunnelRollbackWaitsForPreviousUtunToReappear() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("RuntimeRollbackTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let eventsFile = root.appendingPathComponent("events.log")
+        let executable = root.appendingPathComponent("fake-tun-core")
+        let script = """
+        #!/usr/bin/env python3
+        import json, socket, sys
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(sys.argv[1])
+
+        buf = b""
+        while True:
+            while b"\\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    sys.exit(0)
+                buf += chunk
+            line, buf = buf.split(b"\\n", 1)
+            req = json.loads(line.decode("utf-8"))
+            method = req["method"]
+            if method == "initClash":
+                reply = {"id": req["id"], "method": method, "data": True, "code": 0}
+            elif method == "setupConfig":
+                payload = json.loads(req["data"])
+                cfg = payload["config"]
+                # Force in-place configure to fail while port-0 validation & replacement configure succeed.
+                if cfg.get("mixed-port", 0) != 0 and cfg.get("test-tag") == "force-replace":
+                    reply = {"id": req["id"], "method": method, "data": "in-place rejected", "code": 0}
+                else:
+                    reply = {"id": req["id"], "method": method, "data": "", "code": 0}
+            elif method == "startListener":
+                with open("\(eventsFile.path)", "a") as f:
+                    f.write("start\\n")
+                reply = {"id": req["id"], "method": method, "data": True, "code": 0}
+            elif method == "stopListener":
+                with open("\(eventsFile.path)", "a") as f:
+                    f.write("stop\\n")
+                reply = {"id": req["id"], "method": method, "data": True, "code": 0}
+            elif method in ("closeConnections", "resetConnections"):
+                reply = {"id": req["id"], "method": method, "data": True, "code": 0}
+            else:
+                reply = {"id": req["id"], "method": method, "data": "", "code": 0}
+            sock.sendall((json.dumps(reply) + "\\n").encode("utf-8"))
+        """
+        try Data(script.utf8).write(to: executable)
+        XCTAssertEqual(Darwin.chmod(executable.path, mode_t(0o700)), 0)
+
+        let state = TunnelRollbackState(eventsFile: eventsFile)
+        let runtime = NativeLocalRuntime(
+            executable: executable,
+            directory: root.appendingPathComponent("runs", isDirectory: true),
+            tunnelRoutesProvider: { _ in state.routes() },
+            verifyPortProvider: { _ in state.verifyPort() },
+            interfaceExistsProvider: { $0 == "utun9" },
+            useVerifiedTunnelCore: false,
+            tunnelPollIntervalNs: 10_000_000
+        )
+
+        let first = Data(#"{"mode":"rule","rule":["MATCH,REJECT"]}"#.utf8)
+        let second = Data(#"{"mode":"rule","test-tag":"force-replace","rule":["MATCH,REJECT"]}"#.utf8)
+        let port = try await runtime.replace(configuration: first, useTunnel: true)
+        let initialIface = await runtime.activeTunnelInterface
+        XCTAssertEqual(initialIface, "utun9")
+
+        do {
+            _ = try await runtime.replace(configuration: second, useTunnel: true)
+            XCTFail("Expected replacement candidate listener verification to fail")
+        } catch {}
+
+        XCTAssertEqual(state.recordedDelayPolls, 3)
+        let restoredIface = await runtime.activeTunnelInterface
+        XCTAssertEqual(restoredIface, "utun9")
+        let healthyPort = await runtime.activePort(checkTunnelRoutes: true)
+        XCTAssertEqual(healthyPort, port)
+        await runtime.shutdown()
+    }
+
     func testReconfigurationKeepsProxyPortAndDoesNotReactivateSystemProxy() async throws {
         guard let path = ProcessInfo.processInfo.environment["CUSTOMVPN_TEST_CORE"] else {
             throw XCTSkip("Set CUSTOMVPN_TEST_CORE to the non-privileged workspace core")
@@ -434,4 +620,45 @@ final class NativeLocalRuntimeTests: XCTestCase {
     print(json.dumps([server.server_address[1] for server in servers]), flush=True)
     threading.Event().wait()
     """#
+}
+
+private final class TunnelRollbackState: @unchecked Sendable {
+    private let lock = NSLock()
+    private let eventsFile: URL
+    private var rollbackDelayPolls = 0
+
+    init(eventsFile: URL) { self.eventsFile = eventsFile }
+
+    private func counts() -> (starts: Int, stops: Int) {
+        let text = (try? String(contentsOf: eventsFile, encoding: .utf8)) ?? ""
+        let lines = text.split(whereSeparator: \.isNewline)
+        return (lines.filter { $0 == "start" }.count, lines.filter { $0 == "stop" }.count)
+    }
+
+    var recordedDelayPolls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return rollbackDelayPolls
+    }
+
+    func routes() -> Set<String> {
+        let (starts, stops) = counts()
+        if starts == 1 && stops == 0 {
+            return ["utun9"]
+        }
+        if starts >= 3 {
+            lock.lock()
+            defer { lock.unlock() }
+            if rollbackDelayPolls < 3 {
+                rollbackDelayPolls += 1
+                return []
+            }
+            return ["utun9"]
+        }
+        return []
+    }
+
+    func verifyPort() -> Bool {
+        counts().starts != 2
+    }
 }

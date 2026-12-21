@@ -153,25 +153,31 @@ public actor NativeZapretControl {
         lookup: (@Sendable (String) -> [String])? = nil
     ) -> [String] {
         let resolve = lookup ?? { systemIPv4Lookup($0) }
-        var addresses = Set<String>()
-        for candidate in existing where isPublicIPv4(candidate) {
-            addresses.insert(candidate)
-        }
+        var fresh = Set<String>()
         for host in hosts {
             let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, !trimmed.contains(":") else { continue }
             var addr = in_addr()
             if trimmed.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 {
                 if isPublicIPv4(trimmed) {
-                    addresses.insert(trimmed)
+                    fresh.insert(trimmed)
                 }
             } else {
                 for ip in resolve(trimmed) where isPublicIPv4(ip) {
-                    addresses.insert(ip)
+                    fresh.insert(ip)
                 }
             }
         }
-        return Array(addresses.sorted().prefix(512))
+        let limit = 512
+        let keptFresh = Array(fresh.sorted().prefix(limit))
+        let remaining = limit - keptFresh.count
+        guard remaining > 0 else { return keptFresh }
+        var preserved = Set<String>()
+        for candidate in existing where isPublicIPv4(candidate) && !fresh.contains(candidate) {
+            preserved.insert(candidate)
+        }
+        let keptPreserved = Array(preserved.sorted().prefix(remaining))
+        return (keptFresh + keptPreserved).sorted()
     }
 
     static func isPublicIPv4(_ value: String) -> Bool {
@@ -181,6 +187,8 @@ public actor NativeZapretControl {
         let b0 = (ip >> 24) & 0xff
         let b1 = (ip >> 16) & 0xff
         if b0 == 0 || b0 == 10 || b0 == 127 { return false }
+        // Exclude Carrier-Grade NAT / Shared Address Space (RFC 6598, 100.64.0.0/10).
+        if b0 == 100 && (64...127).contains(b1) { return false }
         if b0 == 169 && b1 == 254 { return false }
         if b0 == 172 && (16...31).contains(b1) { return false }
         if b0 == 192 && b1 == 168 { return false }

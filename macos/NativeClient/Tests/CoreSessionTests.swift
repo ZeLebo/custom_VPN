@@ -191,11 +191,210 @@ final class CoreSessionTests: XCTestCase {
             streamed.append(index)
         }
         XCTAssertEqual(responses.count, 4)
-        for (index, data) in responses.enumerated() {
+        for (index, result) in responses.enumerated() {
+            let data = try result.get()
             XCTAssertEqual(try decodeJSON(data)["data"] as? String, "p\(index)")
         }
         XCTAssertEqual(streamed.values, [3, 2, 1, 0])
         await session.close()
+    }
+
+    func testBatchNonZeroCodePreservesOtherResultsAndKeepsSessionSynced() async throws {
+        let homeDir = try makeHomeDirectory()
+        let executable = try writeScript(named: "fake-core-batch-partial-error", header: "#!/usr/bin/env python3", body: """
+        import json, socket, sys
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(sys.argv[1])
+
+        buf = b""
+        def read_req():
+            global buf
+            while b"\\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    sys.exit(0)
+                buf += chunk
+            line, buf = buf.split(b"\\n", 1)
+            return json.loads(line.decode("utf-8"))
+
+        reqs = [read_req() for _ in range(4)]
+        # Send the failing item FIRST, interleave noise, then send the remaining items.
+        sock.sendall((json.dumps({"id": reqs[1]["id"], "method": reqs[1]["method"], "data": "boom", "code": 42}) + "\\n").encode())
+        sock.sendall((json.dumps({"id": "", "method": "message", "data": "push"}) + "\\n").encode())
+        for idx in (0, 3, 2):
+            r = reqs[idx]
+            sock.sendall((json.dumps({"id": r["id"], "method": r["method"], "data": r["data"], "code": 0}) + "\\n").encode())
+
+        # Serve a follow-up RPC on the same session to verify the socket stayed in sync.
+        nxt = read_req()
+        sock.sendall((json.dumps({"id": nxt["id"], "method": nxt["method"], "data": "alive", "code": 0}) + "\\n").encode())
+        """)
+
+        let session = try await CoreSession.launch(executable: executable, homeDirectory: homeDir)
+        let streamed = LockedList<Int>()
+        let responses = try await session.requestBatch(
+            "asyncTestDelay",
+            payloads: ["p0", "p1", "p2", "p3"],
+            timeout: 2.0
+        ) { index, _ in
+            streamed.append(index)
+        }
+        XCTAssertEqual(responses.count, 4)
+        XCTAssertEqual(try decodeJSON(try responses[0].get())["data"] as? String, "p0")
+        switch responses[1] {
+        case .success:
+            XCTFail("Expected failure for batch element 1")
+        case .failure(let error):
+            guard case .rpcFailed(let method, let code, _) = error else {
+                XCTFail("Unexpected error for batch element 1: \(error)")
+                return
+            }
+            XCTAssertEqual(method, "asyncTestDelay")
+            XCTAssertEqual(code, 42)
+        }
+        XCTAssertEqual(try decodeJSON(try responses[2].get())["data"] as? String, "p2")
+        XCTAssertEqual(try decodeJSON(try responses[3].get())["data"] as? String, "p3")
+        XCTAssertEqual(streamed.values, [1, 0, 3, 2])
+
+        let followUp = try await session.request("ping")
+        XCTAssertEqual(try decodeJSON(followUp)["data"] as? String, "alive")
+        await session.close()
+    }
+
+    func testCancelledRPCDoesNotKillCoreAndSkipsLateAbandonedResponse() async throws {
+        let homeDir = try makeHomeDirectory()
+        let slowStarted = scratchDirectory.appendingPathComponent("slow-started.marker")
+        let releaseSlow = scratchDirectory.appendingPathComponent("release-slow.marker")
+        let slowReplied = scratchDirectory.appendingPathComponent("slow-replied.marker")
+        let executable = try writeScript(named: "fake-core-cancel", header: "#!/usr/bin/env python3", body: """
+        import json, os, socket, sys, threading, time
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(sys.argv[1])
+        send_lock = threading.Lock()
+
+        def send_json(obj):
+            raw = (json.dumps(obj) + "\\n").encode("utf-8")
+            with send_lock:
+                sock.sendall(raw)
+
+        def handle_slow(req):
+            open("\(slowStarted.path)", "w").close()
+            while not os.path.exists("\(releaseSlow.path)"):
+                time.sleep(0.01)
+            send_json({"id": req["id"], "method": req["method"], "data": "late", "code": 7})
+            open("\(slowReplied.path)", "w").close()
+
+        buf = b""
+        while True:
+            while b"\\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    sys.exit(0)
+                buf += chunk
+            line, buf = buf.split(b"\\n", 1)
+            req = json.loads(line.decode("utf-8"))
+            if req["method"] == "slow":
+                threading.Thread(target=handle_slow, args=(req,), daemon=True).start()
+            else:
+                send_json({"id": req["id"], "method": req["method"], "data": req.get("data") or "ok", "code": 0})
+        """)
+
+        let session = try await CoreSession.launch(executable: executable, homeDirectory: homeDir)
+        let cancelledTask = Task {
+            try await session.request("slow", timeout: 5.0)
+        }
+        try await waitForFile(slowStarted)
+        cancelledTask.cancel()
+        do {
+            _ = try await cancelledTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {}
+
+        // Core must still be alive and responsive immediately after cancellation.
+        let fast = try await session.request("ping", payload: "fast-1", timeout: 2.0)
+        XCTAssertEqual(try decodeJSON(fast)["data"] as? String, "fast-1")
+
+        // Let the abandoned slow response land in the socket buffer, then issue another RPC.
+        FileManager.default.createFile(atPath: releaseSlow.path, contents: Data())
+        try await waitForFile(slowReplied)
+
+        let afterLate = try await session.request("echo", payload: "still-alive", timeout: 2.0)
+        XCTAssertEqual(try decodeJSON(afterLate)["data"] as? String, "still-alive")
+        await session.close()
+    }
+
+    func testConcurrentRPCsQueueInFIFOOrderAndQueuedCancelDoesNotCloseSession() async throws {
+        let homeDir = try makeHomeDirectory()
+        let firstStarted = scratchDirectory.appendingPathComponent("fifo-first.marker")
+        let releaseFirst = scratchDirectory.appendingPathComponent("fifo-release.marker")
+        let executable = try writeScript(named: "fake-core-fifo", header: "#!/usr/bin/env python3", body: """
+        import json, os, socket, sys, time
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(sys.argv[1])
+
+        order = []
+        buf = b""
+        while True:
+            while b"\\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    sys.exit(0)
+                buf += chunk
+            line, buf = buf.split(b"\\n", 1)
+            req = json.loads(line.decode("utf-8"))
+            tag = req.get("data")
+            order.append(tag)
+            if tag == "first":
+                open("\(firstStarted.path)", "w").close()
+                while not os.path.exists("\(releaseFirst.path)"):
+                    time.sleep(0.01)
+            reply = {"id": req["id"], "method": req["method"], "data": {"tag": tag, "order": list(order)}, "code": 0}
+            sock.sendall((json.dumps(reply) + "\\n").encode("utf-8"))
+        """)
+
+        let session = try await CoreSession.launch(executable: executable, homeDirectory: homeDir)
+        let firstTask = Task { try await session.request("step", payload: "first", timeout: 5.0) }
+        try await waitForFile(firstStarted)
+
+        let secondTask = Task { try await session.request("step", payload: "second", timeout: 5.0) }
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        let queuedCancelTask = Task { try await session.request("step", payload: "cancelled", timeout: 5.0) }
+        try await Task.sleep(nanoseconds: 40_000_000)
+        queuedCancelTask.cancel()
+        do {
+            _ = try await queuedCancelTask.value
+            XCTFail("Expected queued task cancellation")
+        } catch is CancellationError {}
+
+        let thirdTask = Task { try await session.request("step", payload: "third", timeout: 5.0) }
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        FileManager.default.createFile(atPath: releaseFirst.path, contents: Data())
+
+        let r1 = try decodeJSON(try await firstTask.value)["data"] as? [String: Any]
+        let r2 = try decodeJSON(try await secondTask.value)["data"] as? [String: Any]
+        let r3 = try decodeJSON(try await thirdTask.value)["data"] as? [String: Any]
+
+        XCTAssertEqual(r1?["tag"] as? String, "first")
+        XCTAssertEqual(r2?["tag"] as? String, "second")
+        XCTAssertEqual(r3?["tag"] as? String, "third")
+        XCTAssertEqual(r3?["order"] as? [String], ["first", "second", "third"])
+        await session.close()
+    }
+
+    private func waitForFile(_ url: URL, timeout: TimeInterval = 3.0) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while !FileManager.default.fileExists(atPath: url.path) {
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                XCTFail("Timed out waiting for \(url.lastPathComponent)")
+                return
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
     }
 
     func testTimeoutOversizeAndDisconnectCleanup() async throws {

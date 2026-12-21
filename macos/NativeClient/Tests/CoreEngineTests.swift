@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import NativeCore
@@ -106,6 +107,74 @@ final class CoreEngineTests: XCTestCase {
         await check.close()
     }
 
+    func testDelaysMapsElementFailureToNilWithoutBreakingBatchOrSession() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("CoreEngineTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let executable = root.appendingPathComponent("fake-core-delays")
+        let script = """
+        #!/usr/bin/env python3
+        import json, socket, sys
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(sys.argv[1])
+
+        buf = b""
+        while True:
+            while b"\\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    sys.exit(0)
+                buf += chunk
+            line, buf = buf.split(b"\\n", 1)
+            req = json.loads(line.decode("utf-8"))
+            method = req["method"]
+            if method == "initClash":
+                reply = {"id": req["id"], "method": method, "data": True, "code": 0}
+            elif method == "asyncTestDelay":
+                payload = json.loads(req["data"])
+                name = payload["proxy-name"]
+                if name == "bad-node":
+                    reply = {"id": req["id"], "method": method, "data": "proxy error", "code": 1}
+                elif name == "good-node":
+                    reply = {"id": req["id"], "method": method, "data": json.dumps({"value": 42}), "code": 0}
+                else:
+                    reply = {"id": req["id"], "method": method, "data": json.dumps({"value": 0}), "code": 0}
+            elif method == "getTraffic":
+                reply = {"id": req["id"], "method": method, "data": json.dumps({"up": 12, "down": 34}), "code": 0}
+            else:
+                reply = {"id": req["id"], "method": method, "data": "", "code": 0}
+            sock.sendall((json.dumps(reply) + "\\n").encode("utf-8"))
+        """
+        try Data(script.utf8).write(to: executable)
+        XCTAssertEqual(Darwin.chmod(executable.path, mode_t(0o700)), 0)
+
+        let engine = try await CoreEngine.launch(executable: executable, homeDirectory: home, parseOnly: true)
+        let streamed = LockedDelayMap()
+        let results = try await engine.delays(
+            proxies: ["bad-node", "good-node", "zero-node"],
+            url: "https://example.test",
+            concurrency: 4
+        ) { name, delay in
+            streamed.set(name, delay)
+        }
+
+        XCTAssertEqual(Set(results.keys), ["bad-node", "good-node", "zero-node"])
+        XCTAssertNil(results["bad-node"] ?? nil)
+        XCTAssertEqual(results["good-node"] ?? nil, 42)
+        XCTAssertNil(results["zero-node"] ?? nil)
+        let streamedSnapshot = streamed.snapshot
+        XCTAssertEqual(Set(streamedSnapshot.keys), ["bad-node", "good-node", "zero-node"])
+        XCTAssertEqual(streamedSnapshot["good-node"] ?? nil, 42)
+
+        let traffic = try await engine.traffic()
+        XCTAssertEqual(traffic, CoreEngine.Traffic(up: 12, down: 34))
+        await engine.close()
+    }
+
     func testRealCoreDelaysRunsBatchInParallel() async throws {
         guard let executable = ProcessInfo.processInfo.environment["CUSTOMVPN_TEST_CORE"] else {
             throw XCTSkip("Set CUSTOMVPN_TEST_CORE to the non-privileged workspace core")
@@ -126,5 +195,22 @@ final class CoreEngineTests: XCTestCase {
             throw error
         }
         await check.close()
+    }
+}
+
+private final class LockedDelayMap: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: Int?] = [:]
+
+    var snapshot: [String: Int?] {
+        lock.lock()
+        defer { lock.unlock() }
+        return values
+    }
+
+    func set(_ key: String, _ value: Int?) {
+        lock.lock()
+        values[key] = value
+        lock.unlock()
     }
 }

@@ -4,6 +4,11 @@ import Foundation
 public actor NativeLocalRuntime {
     private let executable: URL
     private let directory: URL
+    private let tunnelRoutesProvider: @Sendable (String?) async -> Set<String>
+    private let verifyPortProvider: @Sendable (UInt16) async -> Bool
+    private let interfaceExistsProvider: @Sendable (String) -> Bool
+    private let useVerifiedTunnelCore: Bool
+    private let tunnelPollIntervalNs: UInt64
     private var providerCache: URL { directory.appendingPathComponent("provider-cache", isDirectory: true) }
     private var engine: CoreEngine?
     private var engineHome: URL?
@@ -15,9 +20,36 @@ public actor NativeLocalRuntime {
     private var closed = false
     private var revision = 0
 
+    internal var activeTunnelInterface: String? { tunnelInterface }
+
     public init(executable: URL, directory: URL) {
+        self.init(
+            executable: executable,
+            directory: directory,
+            tunnelRoutesProvider: { await Self.tunnelRoutes(until: $0) },
+            verifyPortProvider: { port in await Task.detached { LoopbackProxy.confirmsSOCKS(port: port) }.value },
+            interfaceExistsProvider: { if_nametoindex($0) != 0 },
+            useVerifiedTunnelCore: true,
+            tunnelPollIntervalNs: 100_000_000
+        )
+    }
+
+    internal init(
+        executable: URL,
+        directory: URL,
+        tunnelRoutesProvider: @escaping @Sendable (String?) async -> Set<String>,
+        verifyPortProvider: @escaping @Sendable (UInt16) async -> Bool,
+        interfaceExistsProvider: @escaping @Sendable (String) -> Bool = { if_nametoindex($0) != 0 },
+        useVerifiedTunnelCore: Bool = true,
+        tunnelPollIntervalNs: UInt64 = 100_000_000
+    ) {
         self.executable = executable
         self.directory = directory
+        self.tunnelRoutesProvider = tunnelRoutesProvider
+        self.verifyPortProvider = verifyPortProvider
+        self.interfaceExistsProvider = interfaceExistsProvider
+        self.useVerifiedTunnelCore = useVerifiedTunnelCore
+        self.tunnelPollIntervalNs = tunnelPollIntervalNs
     }
 
     public func replace(
@@ -70,39 +102,62 @@ public actor NativeLocalRuntime {
             }
             do {
                 try await existingEngine.configure(scoped, selected: selected)
+                try Task.checkCancellation()
+                guard !closed, revision == candidateRevision else { throw CancellationError() }
                 _ = try? await existingEngine.closeConnections()
                 if useTunnel { _ = try? await existingEngine.resetConnections() }
                 let listenerHealthy = await verify(existingPort)
                 let tunnelHealthy: Bool
-                if let iface = tunnelInterface, if_nametoindex(iface) != 0 {
-                    let routes = await Self.tunnelRoutes(until: iface)
+                if let iface = tunnelInterface, interfaceExistsProvider(iface) {
+                    let routes = await tunnelRoutesProvider(iface)
                     tunnelHealthy = routes.contains(iface)
                 } else {
                     tunnelHealthy = tunnelInterface == nil
                 }
+                try Task.checkCancellation()
+                guard !closed, revision == candidateRevision else { throw CancellationError() }
                 if listenerHealthy && tunnelHealthy {
                     providerPaths = nextProviderPaths
                     return existingPort
                 }
             } catch is CancellationError {
                 throw CancellationError()
+            } catch CoreSessionError.closed {
+                if closed || revision != candidateRevision { throw CancellationError() }
+                throw CoreSessionError.closed
+            } catch CoreSessionError.requestInFlight {
+                throw CoreSessionError.requestInFlight
             } catch {
-                // Fall through to full core replacement if in-place reload failed.
+                // Fall through to full core replacement only when in-place configure itself failed
+                // and the runtime is still active on the same revision.
+                try Task.checkCancellation()
+                guard !closed, revision == candidateRevision else { throw CancellationError() }
             }
         }
 
+        try Task.checkCancellation()
+        guard !closed, revision == candidateRevision else { throw CancellationError() }
+
         let scoped = try Self.isolatedConfiguration(configuration, port: port == nil ? nextPort : 0,
                                                     tunnel: useTunnel, outboundInterface: outboundInterface)
-        if useTunnel, tunnelInterface == nil, !((await Self.tunnelRoutes()).isEmpty) { throw Failure.otherTunnel }
+        if useTunnel, tunnelInterface == nil, !((await tunnelRoutesProvider(nil)).isEmpty) { throw Failure.otherTunnel }
+        try Task.checkCancellation()
+        guard !closed, revision == candidateRevision else { throw CancellationError() }
         let home = try makeHome()
         var candidate: CoreEngine?
         var previousPaused = false
         do {
             let sources = [engineHome.map(Self.providerFolder), providerCache, importedProviderCache].compactMap { $0 }
             try NativeProviderCache.copy(nextProviderPaths, from: sources, into: Self.providerFolder(home))
-            let nextEngine = try await CoreEngine.launch(executable: executable, homeDirectory: home, existingTunnelCore: useTunnel)
+            let nextEngine = try await CoreEngine.launch(
+                executable: executable,
+                homeDirectory: home,
+                existingTunnelCore: useTunnel && useVerifiedTunnelCore
+            )
             candidate = nextEngine
             try await nextEngine.configure(scoped, selected: selected)
+            try Task.checkCancellation()
+            guard !closed, revision == candidateRevision else { throw CancellationError() }
             if let engine {
                 try await nextEngine.setMixedPort(nextPort)
                 try Task.checkCancellation()
@@ -110,15 +165,19 @@ public actor NativeLocalRuntime {
                 try await engine.setListenersEnabled(false)
                 previousPaused = true
             }
-            let before = useTunnel ? await Self.tunnelRoutes() : []
+            try Task.checkCancellation()
+            guard !closed, revision == candidateRevision else { throw CancellationError() }
+            let before = useTunnel ? await tunnelRoutesProvider(nil) : []
+            try Task.checkCancellation()
+            guard !closed, revision == candidateRevision else { throw CancellationError() }
             try await nextEngine.setListenersEnabled(true)
             guard await verify(nextPort) else { throw Failure.listenerUnavailable }
             var nextInterface: String?
             if useTunnel {
                 for _ in 0..<12 {
-                    nextInterface = await Self.tunnelRoutes().subtracting(before).sorted().first
+                    nextInterface = (await tunnelRoutesProvider(nil)).subtracting(before).sorted().first
                     if nextInterface != nil { break }
-                    try await Task.sleep(nanoseconds: 100_000_000)
+                    try await Task.sleep(nanoseconds: tunnelPollIntervalNs)
                 }
                 guard nextInterface != nil else { throw Failure.tunnelUnavailable }
             }
@@ -138,11 +197,20 @@ public actor NativeLocalRuntime {
             await dispose(previous, home: previousHome, saveProviderPaths: previousPaths)
             return nextPort
         } catch {
-            if useTunnel { try? await candidate?.setListenersEnabled(false) }
+            if useTunnel, let candidate {
+                await Task.detached { try? await candidate.setListenersEnabled(false) }.value
+            }
             await dispose(candidate, home: home)
-            if previousPaused, !closed, revision == candidateRevision {
-                try? await engine?.setListenersEnabled(true)
-                if tunnelInterface != nil { tunnelInterface = await Self.tunnelRoutes().sorted().first }
+            if previousPaused, !closed, revision == candidateRevision, let previousEngine = engine {
+                let previousTunnel = tunnelInterface
+                let rollbackBefore = previousTunnel != nil ? await tunnelRoutesProvider(nil) : []
+                await Task.detached { try? await previousEngine.setListenersEnabled(true) }.value
+                if let previousTunnel {
+                    tunnelInterface = await waitForRollbackTunnelInterface(
+                        excluding: rollbackBefore,
+                        preferred: previousTunnel
+                    )
+                }
             }
             throw error
         }
@@ -217,8 +285,8 @@ public actor NativeLocalRuntime {
     public func activePort(checkTunnelRoutes: Bool = true) async -> UInt16? {
         guard let port else { return nil }
         if let tunnelInterface {
-            guard if_nametoindex(tunnelInterface) != 0 else { return nil }
-            if checkTunnelRoutes, !(await Self.tunnelRoutes(until: tunnelInterface)).contains(tunnelInterface) { return nil }
+            guard interfaceExistsProvider(tunnelInterface) else { return nil }
+            if checkTunnelRoutes, !(await tunnelRoutesProvider(tunnelInterface)).contains(tunnelInterface) { return nil }
         }
         guard await verify(port), self.port == port else { return nil }
         return port
@@ -245,7 +313,35 @@ public actor NativeLocalRuntime {
     }
 
     private func verify(_ port: UInt16) async -> Bool {
-        await Task.detached { LoopbackProxy.confirmsSOCKS(port: port) }.value
+        await verifyPortProvider(port)
+    }
+
+    private func waitForRollbackTunnelInterface(excluding before: Set<String>, preferred: String) async -> String? {
+        for attempt in 0..<12 {
+            let current = await tunnelRoutesProvider(nil)
+            let added = current.subtracting(before)
+            if added.contains(preferred) { return preferred }
+            if let firstAdded = added.sorted().first { return firstAdded }
+            if current.contains(preferred) { return preferred }
+            if attempt < 11 {
+                await Self.uncancellableSleep(nanoseconds: tunnelPollIntervalNs)
+            }
+        }
+        let finalRoutes = await tunnelRoutesProvider(nil)
+        if finalRoutes.contains(preferred) { return preferred }
+        return finalRoutes.subtracting(before).sorted().first ?? finalRoutes.sorted().first
+    }
+
+    private static func uncancellableSleep(nanoseconds: UInt64) async {
+        guard nanoseconds > 0 else { return }
+        let delayNs = Int(min(nanoseconds, UInt64(Int.max)))
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + .nanoseconds(delayNs)
+            ) {
+                cont.resume()
+            }
+        }
     }
 
     private func validateCandidate(

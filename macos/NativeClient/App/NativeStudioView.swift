@@ -55,6 +55,7 @@ struct NativeStudioView: View {
     var isDetached: Bool = false
 
     @State private var selectedTab: Tab = .overview
+    @State private var didSyncInitialTab = false
     @State private var overlay: Overlay?
     @State private var selectedSlot: String = "main"
     @State private var serverQuery = ""
@@ -137,21 +138,22 @@ struct NativeStudioView: View {
         )
         .onAppear {
             syncInitialTab()
-            dashboard.inspectorActive = (selectedTab == .inspector)
-            if selectedTab == .inspector { dashboard.pollConnectionsNow() }
+            syncEditorState(dashboard.editor)
+            syncTelemetrySurface()
         }
-        .onChange(of: selectedTab) { tab in
-            dashboard.inspectorActive = (tab == .inspector)
-            if tab == .inspector { dashboard.pollConnectionsNow() }
+        .onChange(of: selectedTab) { _ in
+            syncTelemetrySurface()
+        }
+        .onChange(of: rulesSubtab) { _ in
+            rulesQuery = ""
         }
         .onChange(of: dashboard.editor) { editor in
-            editorText = dashboard.editorDraft
-            editProfileName = dashboard.editingProfileName
-            editProfileURL = dashboard.editingProfileURL
-            webDAV = editor == .webDAV ? dashboard.webDAVDraft : NativeWebDAV()
+            syncEditorState(editor)
+            if editor == .connections { dashboard.pollConnectionsNow() }
         }
         .onChange(of: model.state?.page) { page in
             guard let page else { return }
+            didSyncInitialTab = true
             switch page {
             case "home": selectedTab = .overview
             case "vpn": selectedTab = .servers
@@ -176,7 +178,8 @@ struct NativeStudioView: View {
     }
 
     private func syncInitialTab() {
-        guard let page = model.state?.page else { return }
+        guard !didSyncInitialTab, let page = model.state?.page else { return }
+        didSyncInitialTab = true
         switch page {
         case "vpn": selectedTab = .servers
         case "routes": selectedTab = .rules
@@ -184,6 +187,25 @@ struct NativeStudioView: View {
         case "settings": overlay = .settings
         default: selectedTab = .overview
         }
+    }
+
+    private func syncEditorState(_ editor: NativeDashboard.Editor?) {
+        editorText = dashboard.editorDraft
+        editProfileName = dashboard.editingProfileName
+        editProfileURL = dashboard.editingProfileURL
+        webDAV = editor == .webDAV ? dashboard.webDAVDraft : NativeWebDAV()
+    }
+
+    private func syncTelemetrySurface() {
+        dashboard.inspectorActive = (selectedTab == .inspector)
+        dashboard.overviewActive = (selectedTab == .overview)
+        if selectedTab == .inspector || dashboard.editor == .connections {
+            dashboard.pollConnectionsNow()
+        }
+    }
+
+    fileprivate static func safeSymbol(_ primary: String, fallback: String) -> String {
+        NSImage(systemSymbolName: primary, accessibilityDescription: nil) != nil ? primary : fallback
     }
 
     // MARK: - Top Header & Tab Bar
@@ -213,13 +235,22 @@ struct NativeStudioView: View {
                             .foregroundStyle(accent)
                     }
                 }
-                headerSubtitle(s)
+                HeaderSubtitleView(
+                    telemetry: dashboard.telemetry,
+                    vpnRunning: s.vpnRunning,
+                    connectionStartedAt: s.connectionStartedAt,
+                    profileName: s.currentProfile?.name
+                )
             }
 
             Spacer(minLength: 4)
 
             if !isDetached, let onDetach {
-                headerIconButton("macwindow.on.rectangle", help: "Открыть в отдельном окне", action: onDetach)
+                headerIconButton(
+                    Self.safeSymbol("macwindow.on.rectangle", fallback: "macwindow"),
+                    help: "Открыть в отдельном окне",
+                    action: onDetach
+                )
             }
             headerIconButton("gearshape", help: "Настройки") { overlay = .settings }
 
@@ -252,27 +283,6 @@ struct NativeStudioView: View {
         return s.currentProfile?.name ?? "CustomVPN"
     }
 
-    @ViewBuilder
-    private func headerSubtitle(_ s: NativeMenuState) -> some View {
-        if s.vpnRunning, let start = s.connectionStartedAt {
-            TimelineView(.periodic(from: .now, by: 1)) { _ in
-                let elapsed = Self.formatElapsed(since: start)
-                let down = Self.formatSpeed(dashboard.traffic.down)
-                let up = Self.formatSpeed(dashboard.traffic.up)
-                Text("\(elapsed) · ↓ \(down)  ↑ \(up)")
-                    .font(.system(size: 10.5))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-        } else {
-            Text(s.currentProfile?.name ?? "Добавьте профиль")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-    }
-
     private func tabBar(_ s: NativeMenuState) -> some View {
         HStack(spacing: 3) {
             ForEach(Array(Tab.allCases.enumerated()), id: \.element) { index, tab in
@@ -286,13 +296,8 @@ struct NativeStudioView: View {
                         Text(tab.title)
                             .font(.system(size: 11, weight: active ? .semibold : .medium))
                             .lineLimit(1)
-                        if tab == .inspector && !dashboard.connections.isEmpty {
-                            Text("\(dashboard.connections.count)")
-                                .font(.system(size: 9, weight: .semibold))
-                                .monospacedDigit()
-                                .padding(.horizontal, 4.5)
-                                .padding(.vertical, 1)
-                                .background(active ? accent.opacity(0.24) : Color.primary.opacity(0.08), in: Capsule())
+                        if tab == .inspector {
+                            InspectorBadgeView(telemetry: dashboard.telemetry, active: active, accent: accent)
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -316,11 +321,16 @@ struct NativeStudioView: View {
     private func tabContent(_ s: NativeMenuState) -> some View {
         switch selectedTab {
         case .overview:
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 12) {
-                    overviewTab(s)
+            GeometryReader { geo in
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        overviewTab(s)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(width: geo.size.width, alignment: .topLeading)
+                    .frame(minHeight: geo.size.height, alignment: .topLeading)
                 }
-                .padding(12)
             }
         case .servers:
             serversTab(s)
@@ -385,7 +395,7 @@ struct NativeStudioView: View {
             transportChip(
                 title: "Zapret",
                 subtitle: !s.zapretAvailable ? "Нет" : s.zapretRunning ? "Активен" : "Выкл",
-                icon: "shield.lefthalf.filled",
+                icon: Self.safeSymbol("shield.lefthalf.filled", fallback: "shield"),
                 tint: accent,
                 active: s.zapretRunning,
                 disabled: !s.zapretAvailable || s.zapretBusy
@@ -405,11 +415,25 @@ struct NativeStudioView: View {
         }
 
         // Live connections & services summary (above utility buttons)
-        overviewStatusFooter(s)
+        OverviewStatusFooterView(
+            telemetry: dashboard.telemetry,
+            vpnRunning: s.vpnRunning,
+            localPort: dashboard.localPortValue,
+            routes: s.routes,
+            accent: accent,
+            surfaceCard: surfaceCard,
+            onOpenInspector: { selectedTab = .inspector },
+            onOpenServices: {
+                rulesSubtab = .services
+                selectedTab = .rules
+            }
+        )
 
-        // Utility / debug actions at the bottom
+        Spacer(minLength: 0)
+
+        // Utility / debug actions pinned to the bottom of the overview screen
         HStack(spacing: 8) {
-            quickActionButton("Терминал", icon: "terminal", disabled: !s.vpnRunning) {
+            quickActionButton("Терминал", icon: Self.safeSymbol("terminal", fallback: "chevron.right.square"), disabled: !s.vpnRunning) {
                 dashboard.copyTerminalProxy()
             }
             quickActionButton("Сбросить", icon: "bolt.slash", disabled: !s.vpnRunning || dashboard.editorBusy) {
@@ -437,7 +461,7 @@ struct NativeStudioView: View {
                     .minimumScaleFactor(0.85)
             }
             .padding(.horizontal, 8)
-            .frame(maxWidth: .infinity, minHeight: 34)
+            .frame(maxWidth: .infinity, minHeight: 30)
             .background(active ? accent.opacity(0.14) : surfaceCard, in: RoundedRectangle(cornerRadius: DS.controlRadius + 1))
             .overlay {
                 RoundedRectangle(cornerRadius: DS.controlRadius + 1)
@@ -446,95 +470,6 @@ struct NativeStudioView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-    }
-
-    private func overviewStatusFooter(_ s: NativeMenuState) -> some View {
-        let total = dashboard.connections.count
-        let direct = dashboard.connections.filter(\.isDirect).count
-        return VStack(alignment: .leading, spacing: 8) {
-            Button {
-                selectedTab = .inspector
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "waveform.path.ecg")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(accent)
-                    Text(s.vpnRunning ? "Соединения: \(total)" : "Соединения не отслеживаются")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .monospacedDigit()
-                    if s.vpnRunning && direct > 0 {
-                        Text("\(direct) DIRECT")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .monospacedDigit()
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(Color.orange.opacity(0.16), in: Capsule())
-                            .foregroundStyle(.orange)
-                    }
-                    Spacer(minLength: 4)
-                    if let port = dashboard.localPortValue {
-                        Text(":\(port)")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if !s.routes.isEmpty {
-                Divider().opacity(0.45)
-                HStack(spacing: 8) {
-                    ForEach(s.routes, id: \.name) { route in
-                        let selected = route.paths.first { $0.selected }
-                        Button {
-                            rulesSubtab = .services
-                            selectedTab = .rules
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: route.name == "YouTube" ? "play.rectangle.fill" : "gamecontroller.fill")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                                Text(route.name)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                Spacer(minLength: 2)
-                                Text(selected?.name ?? "VPN")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(accent)
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 10)
-                            .frame(maxWidth: .infinity, minHeight: 34)
-                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: DS.controlRadius))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            if dashboard.wireGuardDomainsCount > 0 {
-                Divider().opacity(0.45)
-                HStack(spacing: 6) {
-                    Image(systemName: "lock.shield")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                    Text("WireGuard bypass: \(dashboard.wireGuardDomainsCount) зон/сетей")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-            }
-        }
-        .padding(10)
-        .background(surfaceCard, in: RoundedRectangle(cornerRadius: 11))
-        .overlay {
-            RoundedRectangle(cornerRadius: 11)
-                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
-        }
     }
 
     private func transportChip(
@@ -547,17 +482,17 @@ struct NativeStudioView: View {
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Image(systemName: icon)
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(active ? tint : .secondary)
                     Spacer(minLength: 0)
                     Circle()
                         .fill(active ? tint : Color.secondary.opacity(0.3))
-                        .frame(width: 7, height: 7)
+                        .frame(width: 6.5, height: 6.5)
                 }
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 1.5) {
                     Text(title)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.primary)
@@ -567,8 +502,8 @@ struct NativeStudioView: View {
                         .lineLimit(1)
                 }
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(active ? tint.opacity(0.13) : surfaceCard, in: RoundedRectangle(cornerRadius: DS.cardRadius))
             .overlay {
@@ -589,7 +524,7 @@ struct NativeStudioView: View {
         let selectedNode = slot.groups.flatMap(\.servers).first { $0.selected }
         let serverLabel = (selectedNode?.label ?? slot.server)?.replacingOccurrences(of: "RESERV / ", with: "")
 
-        return VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Text(slot.name)
                     .font(.system(size: 10, weight: .bold))
@@ -666,8 +601,8 @@ struct NativeStudioView: View {
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.tertiary)
                     }
-                    .padding(.horizontal, 11)
-                    .frame(maxWidth: .infinity, minHeight: DS.actionHeight)
+                    .padding(.horizontal, 10)
+                    .frame(maxWidth: .infinity, minHeight: 32)
                     .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: DS.controlRadius))
                     .contentShape(Rectangle())
                 }
@@ -682,7 +617,8 @@ struct NativeStudioView: View {
                 profileUsageCompact(profile)
             }
         }
-        .padding(11)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
         .background(surfaceCard, in: RoundedRectangle(cornerRadius: 12))
         .overlay {
             RoundedRectangle(cornerRadius: 12)
@@ -745,7 +681,7 @@ struct NativeStudioView: View {
                     .lineLimit(1)
             }
             .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: DS.actionHeight)
+            .frame(maxWidth: .infinity, minHeight: 32)
             .background(surfaceCard, in: RoundedRectangle(cornerRadius: DS.controlRadius))
             .overlay { RoundedRectangle(cornerRadius: DS.controlRadius).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1) }
             .contentShape(Rectangle())
@@ -758,12 +694,17 @@ struct NativeStudioView: View {
     // MARK: - Tab 2: Servers (60+ friendly)
 
     private func serversTab(_ s: NativeMenuState) -> some View {
-        let slots = s.vpnSlots ?? []
+        let slots = s.vpnSlots ?? [
+            MenuVpnSlot(id: "main", name: "MAIN", enabled: s.vpnRunning, profileId: s.currentProfileId, server: s.currentServer?.name, groups: s.groups)
+        ]
         let activeSlot = slots.first { $0.id == selectedSlot } ?? slots.first
         let rawServers = activeSlot?.groups.first?.servers ?? []
-        let checking = s.pingingSlot == activeSlot?.id
+        let checking = activeSlot != nil && s.pingingSlot == activeSlot?.id
         let doneCount = checking ? rawServers.filter { $0.delay != nil }.count : 0
         let filtered = filteredServers(rawServers)
+        let activeSlotID = activeSlot?.id ?? "main"
+        let keyed = keyedServers(filtered, slotID: activeSlotID)
+        let rowDisabled = model.busy.contains("server") || (s.vpnBusy && !s.nodeBusy)
 
         return VStack(spacing: 8) {
             VStack(spacing: 8) {
@@ -862,14 +803,30 @@ struct NativeStudioView: View {
             } else {
                 ScrollView(showsIndicators: false) {
                     LazyVStack(spacing: 5) {
-                        ForEach(filtered, id: \.name) { node in
-                            serverRow(node, slotID: activeSlot?.id ?? "main", groupID: activeSlot?.groups.first?.id ?? "servers", checking: checking && node.delay == nil, disabled: s.nodeBusy || model.busy.contains("server"))
+                        ForEach(keyed, id: \.id) { entry in
+                            serverRow(
+                                entry.server,
+                                slotID: activeSlotID,
+                                groupID: activeSlot?.groups.first?.id ?? "servers",
+                                checking: checking && entry.server.delay == nil,
+                                disabled: rowDisabled
+                            )
                         }
                     }
                     .padding(.horizontal, 12)
                     .padding(.bottom, 12)
                 }
             }
+        }
+    }
+
+    private func keyedServers(_ servers: [MenuServer], slotID: String) -> [(id: String, server: MenuServer)] {
+        var seen: [String: Int] = [:]
+        return servers.map { server in
+            let count = seen[server.name, default: 0]
+            seen[server.name] = count + 1
+            let id = count == 0 ? "\(slotID):\(server.name)" : "\(slotID):\(server.name)#\(count)"
+            return (id: id, server: server)
         }
     }
 
@@ -1235,8 +1192,9 @@ struct NativeStudioView: View {
     }
 
     private func ruleRow(_ s: NativeMenuState, rule: MenuRule, site: Bool) -> some View {
-        HStack(spacing: 6) {
-            Toggle("", isOn: Binding(
+        let options = routeOptions(in: s, site: site, including: rule.route, fallbackLabel: rule.target)
+        return HStack(spacing: 6) {
+            Toggle("Включить \(rule.name)", isOn: Binding(
                 get: { rule.isEnabled },
                 set: { enabled in
                     model.send(site ? "toggleSite" : "toggleApp", value: rule.id, fields: ["enabled": enabled])
@@ -1265,7 +1223,7 @@ struct NativeStudioView: View {
                     model.send(site ? "saveSite" : "saveApp", value: route, fields: ["name": rule.id, "previous": rule.id])
                 }
             )) {
-                ForEach(s.routeOptions(site: site)) { Text($0.name).tag($0.id) }
+                ForEach(options) { Text($0.name).tag($0.id) }
             }
             .labelsHidden()
             .controlSize(.small)
@@ -1286,178 +1244,29 @@ struct NativeStudioView: View {
         .disabled(s.rulesBusy)
     }
 
+    private func routeOptions(in s: NativeMenuState, site: Bool, including currentRoute: String, fallbackLabel: String? = nil) -> [MenuOption] {
+        let base = s.routeOptions(site: site)
+        if base.contains(where: { $0.id == currentRoute }) { return base }
+        let label = (fallbackLabel?.isEmpty == false) ? fallbackLabel! : currentRoute
+        return base + [MenuOption(id: currentRoute, name: label)]
+    }
+
     // MARK: - Tab 4: Live Inspector
 
     private func inspectorTab(_ s: NativeMenuState) -> some View {
-        let filtered = filteredConnections()
-        let directCount = dashboard.connections.filter(\.isDirect).count
-
-        return VStack(spacing: 8) {
-            VStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    unifiedBubbles(
-                        options: [
-                            (InspectorFilter.all.rawValue, "Все (\(dashboard.connections.count))", "circle.grid.2x2", accent),
-                            (InspectorFilter.vpn.rawValue, "VPN (\(max(0, dashboard.connections.count - directCount)))", "shield", accent),
-                            (InspectorFilter.direct.rawValue, "DIRECT (\(directCount))", "arrow.right", Color(nsColor: .systemOrange)),
-                        ],
-                        selection: inspectorFilter.rawValue
-                    ) { raw in
-                        if let next = InspectorFilter(rawValue: raw) { inspectorFilter = next }
-                    }
-
-                    compactIcon("arrow.clockwise", help: "Обновить соединения", disabled: !s.vpnRunning) {
-                        dashboard.pollConnectionsNow()
-                    }
-                    compactIcon("xmark.circle", help: "Закрыть все соединения", disabled: !s.vpnRunning || dashboard.connections.isEmpty) {
-                        dashboard.closeAllConnections()
-                    }
-                }
-                searchBar("Фильтр: домен, процесс, правило…", text: $inspectorQuery)
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-
-            if !s.vpnRunning {
-                Spacer()
-                Text("Включите VPN, чтобы видеть активные соединения в реальном времени.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 28)
-                Spacer()
-            } else if filtered.isEmpty {
-                Spacer()
-                Text(dashboard.connections.isEmpty ? "Нет активных соединений." : "Соединений по фильтру нет.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                Spacer()
-            } else {
-                ScrollView(showsIndicators: false) {
-                    LazyVStack(spacing: 6) {
-                        ForEach(filtered) { connection in
-                            connectionCard(s, connection: connection)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 12)
-                }
-            }
-        }
-    }
-
-    private func filteredConnections() -> [CoreEngine.Connection] {
-        var list = dashboard.connections
-        switch inspectorFilter {
-        case .all: break
-        case .vpn: list = list.filter { !$0.isDirect && !$0.isRejected }
-        case .direct: list = list.filter(\.isDirect)
-        }
-        let q = inspectorQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !q.isEmpty {
-            list = list.filter { conn in
-                conn.displayHost.localizedCaseInsensitiveContains(q) ||
-                (conn.metadata.process ?? "").localizedCaseInsensitiveContains(q) ||
-                (conn.rule ?? "").localizedCaseInsensitiveContains(q) ||
-                (conn.rulePayload ?? "").localizedCaseInsensitiveContains(q) ||
-                (conn.chains ?? []).joined(separator: " ").localizedCaseInsensitiveContains(q)
-            }
-        }
-        return list
-    }
-
-    private func connectionCard(_ s: NativeMenuState, connection: CoreEngine.Connection) -> some View {
-        let host = connection.displayHost
-        let port = connection.metadata.destinationPort.map { ":\($0)" } ?? ""
-        let proto = (connection.metadata.network ?? "tcp").uppercased()
-        let process = (connection.metadata.process ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let chainText = (connection.chains ?? []).reversed().joined(separator: " → ")
-        let canAddDomain = (try? NativeRouting.normalizeSiteDomain(host)) != nil
-
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text(host + port)
-                    .font(.system(size: 12, weight: .semibold))
-                    .lineLimit(1)
-                    .textSelection(.enabled)
-                Text(proto)
-                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
-                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 4)
-                if let down = connection.download, let up = connection.upload {
-                    Text("↓\(Self.shortBytes(down)) ↑\(Self.shortBytes(up))")
-                        .font(.system(size: 9.5))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            HStack(spacing: 6) {
-                if !process.isEmpty {
-                    Label(process, systemImage: "app")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                if let rule = connection.rule, !rule.isEmpty {
-                    let ruleLabel = [rule, connection.rulePayload].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ": ")
-                    Text(ruleLabel)
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-
-            HStack(spacing: 6) {
-                targetPill(chainText.isEmpty ? "DIRECT" : chainText)
-                Spacer(minLength: 4)
-                if canAddDomain || !process.isEmpty {
-                    Menu {
-                        if canAddDomain {
-                            Section("Домен \(host)") {
-                                ForEach(s.routeOptions(site: true)) { option in
-                                    Button("→ \(option.name)") {
-                                        model.send("saveSite", value: option.id, fields: ["name": host])
-                                    }
-                                }
-                            }
-                        }
-                        if !process.isEmpty {
-                            Section("Процесс \(process)") {
-                                ForEach(s.routeOptions(site: false)) { option in
-                                    Button("→ \(option.name)") {
-                                        model.send("saveApp", value: option.id, fields: ["name": process])
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        Label("В правила", systemImage: "plus.circle")
-                            .font(.system(size: 10, weight: .medium))
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                }
-                Button { dashboard.refreshConnections(closing: connection.id) } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 20, height: 20)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Закрыть соединение")
-            }
-        }
-        .padding(9)
-        .background(connection.isDirect ? Color.orange.opacity(0.06) : surfaceCard, in: RoundedRectangle(cornerRadius: 10))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(connection.isDirect ? Color.orange.opacity(0.28) : Color.primary.opacity(0.06), lineWidth: 0.9)
-        }
+        InspectorConnectionsListView(
+            telemetry: dashboard.telemetry,
+            state: s,
+            inspectorFilter: $inspectorFilter,
+            inspectorQuery: $inspectorQuery,
+            accent: accent,
+            surfaceCard: surfaceCard,
+            onPoll: { dashboard.pollConnectionsNow() },
+            onCloseAll: { dashboard.closeAllConnections() },
+            onCloseConnection: { dashboard.refreshConnections(closing: $0) },
+            onSaveSite: { route, host in model.send("saveSite", value: route, fields: ["name": host]) },
+            onSaveApp: { route, process in model.send("saveApp", value: route, fields: ["name": process]) }
+        )
     }
 
     // MARK: - Unified Overlays (Settings, Profiles, Rule Editor, App Picker, All Rules)
@@ -1773,7 +1582,7 @@ struct NativeStudioView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                 Picker("Маршрут", selection: $draftRoute) {
-                    ForEach(s.routeOptions(site: site)) { Text($0.name).tag($0.id) }
+                    ForEach(routeOptions(in: s, site: site, including: draftRoute)) { Text($0.name).tag($0.id) }
                 }
                 .labelsHidden()
             }
@@ -2191,27 +2000,442 @@ struct NativeStudioView: View {
         }
     }
 
-    private static func formatElapsed(since start: TimeInterval) -> String {
+    fileprivate static func formatElapsed(since start: TimeInterval) -> String {
         let seconds = Int(max(0, ProcessInfo.processInfo.systemUptime - start))
-        let h = (seconds / 3_600) % 24
+        let h = seconds / 3_600
         let m = (seconds / 60) % 60
         let s = seconds % 60
         return h > 0 ? String(format: "%02d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
     }
 
-    private static func formatSpeed(_ bytesPerSec: Int64) -> String {
+    fileprivate static func formatSpeed(_ bytesPerSec: Int64) -> String {
         let b = Double(max(0, bytesPerSec))
         if b < 1024 { return "\(Int(b)) B/s" }
         if b < 1024 * 1024 { return String(format: "%.0f KB/s", b / 1024) }
         return String(format: "%.1f MB/s", b / (1024 * 1024))
     }
 
-    private static func shortBytes(_ bytes: Int64) -> String {
+    fileprivate static func shortBytes(_ bytes: Int64) -> String {
         let b = Double(max(0, bytes))
         if b < 1024 { return "\(Int(b))B" }
         if b < 1024 * 1024 { return String(format: "%.0fK", b / 1024) }
         if b < 1024 * 1024 * 1024 { return String(format: "%.1fM", b / (1024 * 1024)) }
         return String(format: "%.1fG", b / (1024 * 1024 * 1024))
+    }
+
+    fileprivate static func targetPillView(_ target: String, accent: Color) -> some View {
+        let upper = target.uppercased()
+        let color: Color = upper.contains("REJECT") || upper.contains("BLOCK") ? .red :
+            upper == "DIRECT" || upper.hasPrefix("DIRECT") ? .orange :
+            upper.contains("RESERV") ? .purple :
+            upper.contains("BEST") ? .teal : accent
+        return Text(target)
+            .font(.system(size: 10, weight: .semibold))
+            .lineLimit(1)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
+            .foregroundStyle(color)
+    }
+}
+
+private struct HeaderSubtitleView: View {
+    @ObservedObject var telemetry: LiveTelemetryStore
+    let vpnRunning: Bool
+    let connectionStartedAt: TimeInterval?
+    let profileName: String?
+
+    var body: some View {
+        if vpnRunning, let start = connectionStartedAt {
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                let elapsed = NativeStudioView.formatElapsed(since: start)
+                let down = NativeStudioView.formatSpeed(telemetry.traffic.down)
+                let up = NativeStudioView.formatSpeed(telemetry.traffic.up)
+                Text("\(elapsed) · ↓ \(down)  ↑ \(up)")
+                    .font(.system(size: 10.5))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        } else {
+            Text(profileName ?? "Добавьте профиль")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+}
+
+private struct InspectorBadgeView: View {
+    @ObservedObject var telemetry: LiveTelemetryStore
+    let active: Bool
+    let accent: Color
+
+    var body: some View {
+        if !telemetry.connections.isEmpty {
+            Text("\(telemetry.connections.count)")
+                .font(.system(size: 9, weight: .semibold))
+                .monospacedDigit()
+                .padding(.horizontal, 4.5)
+                .padding(.vertical, 1)
+                .background(active ? accent.opacity(0.24) : Color.primary.opacity(0.08), in: Capsule())
+        }
+    }
+}
+
+private struct OverviewStatusFooterView: View {
+    @ObservedObject var telemetry: LiveTelemetryStore
+    let vpnRunning: Bool
+    let localPort: UInt16?
+    let routes: [MenuServiceRoute]
+    let accent: Color
+    let surfaceCard: Color
+    let onOpenInspector: () -> Void
+    let onOpenServices: () -> Void
+
+    var body: some View {
+        let total = telemetry.connections.count
+        let direct = telemetry.connections.filter(\.isDirect).count
+        VStack(alignment: .leading, spacing: 6) {
+            Button(action: onOpenInspector) {
+                HStack(spacing: 7) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(accent)
+                    Text(vpnRunning ? "Соединения: \(total)" : "Соединения не отслеживаются")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .monospacedDigit()
+                    if vpnRunning && direct > 0 {
+                        Text("\(direct) DIRECT")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .monospacedDigit()
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                            .foregroundStyle(.orange)
+                    }
+                    Spacer(minLength: 4)
+                    if let port = localPort {
+                        Text(":\(port)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if !routes.isEmpty {
+                Divider().opacity(0.45)
+                HStack(spacing: 8) {
+                    ForEach(routes, id: \.name) { route in
+                        let selected = route.paths.first { $0.selected }
+                        Button(action: onOpenServices) {
+                            HStack(spacing: 6) {
+                                Image(systemName: route.name == "YouTube" ? "play.rectangle.fill" : "gamecontroller.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                Text(route.name)
+                                    .font(.system(size: 11, weight: .medium))
+                                Spacer(minLength: 2)
+                                Text(selected?.name ?? "VPN")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(accent)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9)
+                            .frame(maxWidth: .infinity, minHeight: 28)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if telemetry.wireGuardDomainsCount > 0 {
+                Divider().opacity(0.45)
+                HStack(spacing: 6) {
+                    Image(systemName: "lock.shield")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Text("WireGuard bypass: \(telemetry.wireGuardDomainsCount) зон/сетей")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(surfaceCard, in: RoundedRectangle(cornerRadius: 11))
+        .overlay {
+            RoundedRectangle(cornerRadius: 11)
+                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+        }
+    }
+}
+
+private struct InspectorConnectionsListView: View {
+    @ObservedObject var telemetry: LiveTelemetryStore
+    let state: NativeMenuState
+    @Binding var inspectorFilter: NativeStudioView.InspectorFilter
+    @Binding var inspectorQuery: String
+    let accent: Color
+    let surfaceCard: Color
+    let onPoll: () -> Void
+    let onCloseAll: () -> Void
+    let onCloseConnection: (String) -> Void
+    let onSaveSite: (String, String) -> Void
+    let onSaveApp: (String, String) -> Void
+
+    private let toolRadius: CGFloat = 8
+    private let toolHeight: CGFloat = 28
+
+    var body: some View {
+        let filtered = filteredConnections()
+        let directCount = telemetry.connections.filter(\.isDirect).count
+
+        VStack(spacing: 8) {
+            VStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    filterBubbles(
+                        options: [
+                            (NativeStudioView.InspectorFilter.all.rawValue, "Все (\(telemetry.connections.count))", "circle.grid.2x2", accent),
+                            (NativeStudioView.InspectorFilter.vpn.rawValue, "VPN (\(max(0, telemetry.connections.count - directCount)))", "shield", accent),
+                            (NativeStudioView.InspectorFilter.direct.rawValue, "DIRECT (\(directCount))", "arrow.right", Color(nsColor: .systemOrange)),
+                        ],
+                        selection: inspectorFilter.rawValue
+                    ) { raw in
+                        if let next = NativeStudioView.InspectorFilter(rawValue: raw) { inspectorFilter = next }
+                    }
+
+                    compactIcon("arrow.clockwise", help: "Обновить соединения", disabled: !state.vpnRunning, action: onPoll)
+                    compactIcon("xmark.circle", help: "Закрыть все соединения", disabled: !state.vpnRunning || telemetry.connections.isEmpty, action: onCloseAll)
+                }
+                searchBar
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+
+            if !state.vpnRunning {
+                Spacer()
+                Text("Включите VPN, чтобы видеть активные соединения в реальном времени.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+                Spacer()
+            } else if filtered.isEmpty {
+                Spacer()
+                Text(telemetry.connections.isEmpty ? "Нет активных соединений." : "Соединений по фильтру нет.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            } else {
+                ScrollView(showsIndicators: false) {
+                    LazyVStack(spacing: 6) {
+                        ForEach(filtered) { connection in
+                            connectionCard(connection)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
+                }
+            }
+        }
+    }
+
+    private func filteredConnections() -> [CoreEngine.Connection] {
+        var list = telemetry.connections
+        switch inspectorFilter {
+        case .all: break
+        case .vpn: list = list.filter { !$0.isDirect && !$0.isRejected }
+        case .direct: list = list.filter(\.isDirect)
+        }
+        let q = inspectorQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !q.isEmpty {
+            list = list.filter { conn in
+                conn.displayHost.localizedCaseInsensitiveContains(q) ||
+                (conn.metadata.process ?? "").localizedCaseInsensitiveContains(q) ||
+                (conn.rule ?? "").localizedCaseInsensitiveContains(q) ||
+                (conn.rulePayload ?? "").localizedCaseInsensitiveContains(q) ||
+                (conn.chains ?? []).joined(separator: " ").localizedCaseInsensitiveContains(q)
+            }
+        }
+        return list
+    }
+
+    private func connectionCard(_ connection: CoreEngine.Connection) -> some View {
+        let host = connection.displayHost
+        let port = connection.metadata.destinationPort.map { ":\($0)" } ?? ""
+        let proto = (connection.metadata.network ?? "tcp").uppercased()
+        let process = (connection.metadata.process ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let chainText = (connection.chains ?? []).reversed().joined(separator: " → ")
+        let canAddDomain = (try? NativeRouting.normalizeSiteDomain(host)) != nil
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(host + port)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .textSelection(.enabled)
+                Text(proto)
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                if let down = connection.download, let up = connection.upload {
+                    Text("↓\(NativeStudioView.shortBytes(down)) ↑\(NativeStudioView.shortBytes(up))")
+                        .font(.system(size: 9.5))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 6) {
+                if !process.isEmpty {
+                    Label(process, systemImage: "app")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                if let rule = connection.rule, !rule.isEmpty {
+                    let ruleLabel = [rule, connection.rulePayload].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ": ")
+                    Text(ruleLabel)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            HStack(spacing: 6) {
+                NativeStudioView.targetPillView(chainText.isEmpty ? "DIRECT" : chainText, accent: accent)
+                Spacer(minLength: 4)
+                if canAddDomain || !process.isEmpty {
+                    Menu {
+                        if canAddDomain {
+                            Section("Домен \(host)") {
+                                ForEach(state.routeOptions(site: true)) { option in
+                                    Button("→ \(option.name)") {
+                                        onSaveSite(option.id, host)
+                                    }
+                                }
+                            }
+                        }
+                        if !process.isEmpty {
+                            Section("Процесс \(process)") {
+                                ForEach(state.routeOptions(site: false)) { option in
+                                    Button("→ \(option.name)") {
+                                        onSaveApp(option.id, process)
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("В правила", systemImage: "plus.circle")
+                            .font(.system(size: 10, weight: .medium))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+                Button { onCloseConnection(connection.id) } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Закрыть соединение")
+            }
+        }
+        .padding(9)
+        .background(connection.isDirect ? Color.orange.opacity(0.06) : surfaceCard, in: RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(connection.isDirect ? Color.orange.opacity(0.28) : Color.primary.opacity(0.06), lineWidth: 0.9)
+        }
+    }
+
+    private func filterBubbles(
+        options: [(id: String, title: String, icon: String, tint: Color)],
+        selection: String,
+        onSelect: @escaping (String) -> Void
+    ) -> some View {
+        HStack(spacing: 6) {
+            ForEach(options, id: \.id) { option in
+                let active = option.id == selection
+                Button {
+                    if !active { onSelect(option.id) }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: option.icon)
+                            .font(.system(size: 10, weight: active ? .semibold : .medium))
+                            .foregroundStyle(active ? option.tint : .secondary)
+                        Text(option.title)
+                            .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                            .foregroundStyle(active ? option.tint : .secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: toolHeight)
+                    .background(active ? option.tint.opacity(0.15) : surfaceCard, in: RoundedRectangle(cornerRadius: toolRadius))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: toolRadius)
+                            .strokeBorder(active ? option.tint.opacity(0.55) : Color.primary.opacity(0.08), lineWidth: 0.9)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func compactIcon(_ symbol: String, help: String, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.primary)
+                .frame(width: toolHeight, height: toolHeight)
+                .background(surfaceCard, in: RoundedRectangle(cornerRadius: toolRadius))
+                .overlay { RoundedRectangle(cornerRadius: toolRadius).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8) }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.38 : 1)
+        .help(help)
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            TextField("Фильтр: домен, процесс, правило…", text: $inspectorQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+            if !inspectorQuery.isEmpty {
+                Button { inspectorQuery = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(height: toolHeight)
+        .background(surfaceCard, in: RoundedRectangle(cornerRadius: toolRadius))
+        .overlay { RoundedRectangle(cornerRadius: toolRadius).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8) }
     }
 }
 
@@ -2222,27 +2446,45 @@ private struct AccentSwitchStyle: ToggleStyle {
     var large: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let width: CGFloat = large ? 36 : 28
-        let height: CGFloat = large ? 20 : 16
-        let knob: CGFloat = height - 4
+        SwitchBody(configuration: configuration, accent: accent, large: large)
+    }
 
-        Button {
-            withAnimation(.easeInOut(duration: 0.16)) {
-                configuration.isOn.toggle()
+    private struct SwitchBody: View {
+        let configuration: Configuration
+        let accent: Color
+        let large: Bool
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let width: CGFloat = large ? 36 : 28
+            let height: CGFloat = large ? 20 : 16
+            let knob: CGFloat = height - 4
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    configuration.isOn.toggle()
+                }
+            } label: {
+                ZStack(alignment: configuration.isOn ? .trailing : .leading) {
+                    Capsule()
+                        .fill(configuration.isOn ? accent : Color.primary.opacity(0.18))
+                        .frame(width: width, height: height)
+                    Circle()
+                        .fill(Color.white)
+                        .shadow(color: .black.opacity(0.22), radius: 1.2, y: 0.5)
+                        .frame(width: knob, height: knob)
+                        .padding(2)
+                }
+                .contentShape(Capsule())
             }
-        } label: {
-            ZStack(alignment: configuration.isOn ? .trailing : .leading) {
-                Capsule()
-                    .fill(configuration.isOn ? accent : Color.primary.opacity(0.18))
-                    .frame(width: width, height: height)
-                Circle()
-                    .fill(Color.white)
-                    .shadow(color: .black.opacity(0.22), radius: 1.2, y: 0.5)
-                    .frame(width: knob, height: knob)
-                    .padding(2)
+            .buttonStyle(.plain)
+            .opacity(isEnabled ? 1 : 0.45)
+            .accessibilityRepresentation {
+                Toggle(isOn: configuration.$isOn) {
+                    configuration.label
+                }
+                .accessibilityValue(configuration.isOn ? "Вкл" : "Выкл")
             }
-            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
     }
 }

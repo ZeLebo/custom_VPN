@@ -115,6 +115,79 @@ final class NativeZapretControlTests: XCTestCase {
         XCTAssertEqual(resolved, ["198.51.100.4", "198.51.100.9", "203.0.113.7"])
     }
 
+    func testResolveVPNServerIPsFiltersCGNATRange() {
+        let resolved = NativeZapretControl.resolveVPNServerIPs(
+            hosts: [
+                "cgnat.example.org",
+                "100.63.255.255",
+                "100.64.0.0",
+                "100.127.255.255",
+                "100.128.0.0",
+            ],
+            preserving: ["100.64.1.1", "100.100.100.100", "203.0.113.10"],
+            lookup: { _ in ["100.64.0.1", "100.127.0.1", "198.51.100.20"] }
+        )
+        XCTAssertEqual(resolved, ["100.128.0.0", "100.63.255.255", "198.51.100.20", "203.0.113.10"])
+    }
+
+    func testResolveVPNServerIPsPrioritizesFreshResolvesAt512Limit() {
+        var existing: [String] = []
+        for third in 0..<3 {
+            for fourth in 1...200 {
+                existing.append("1.0.\(third).\(fourth)")
+            }
+        }
+        XCTAssertGreaterThan(existing.count, 512)
+
+        let resolved = NativeZapretControl.resolveVPNServerIPs(
+            hosts: ["fresh.example.org", "203.0.113.99"],
+            preserving: existing,
+            lookup: { _ in ["198.51.100.77", "203.0.113.99"] }
+        )
+        XCTAssertEqual(resolved.count, 512)
+        XCTAssertTrue(resolved.contains("198.51.100.77"))
+        XCTAssertTrue(resolved.contains("203.0.113.99"))
+        XCTAssertEqual(resolved, resolved.sorted())
+    }
+
+    func testWireGuardBypassExcludesFullTunnelSlashOneHalves() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let fullTunnelServices: [String: [String: Any]] = [
+            "Setup:/Network/Service/wg/Interface": ["SubType": "com.wireguard.macos"],
+            "State:/Network/Service/wg/IPv4": [
+                "InterfaceName": "utun7",
+                "Addresses": ["10.66.66.2"],
+                "AdditionalRoutes": [
+                    ["DestinationAddress": "0.0.0.0", "SubnetMask": "128.0.0.0"],
+                    ["DestinationAddress": "128.0.0.0", "SubnetMask": "128.0.0.0"],
+                ],
+            ],
+            "State:/Network/Service/wg/DNS": [
+                "ServerAddresses": ["1.1.1.1"],
+                "SupplementalMatchDomains": ["corp.test"],
+            ],
+        ]
+        XCTAssertEqual(WireGuardBypass.exceptions(fullTunnelServices, resolverDirectory: directory), WireGuardBypass.local)
+
+        var mixedServices = fullTunnelServices
+        mixedServices["State:/Network/Service/wg/IPv4"] = [
+            "InterfaceName": "utun7",
+            "Addresses": ["10.66.66.2"],
+            "AdditionalRoutes": [
+                ["DestinationAddress": "0.0.0.0", "SubnetMask": "128.0.0.0"],
+                ["DestinationAddress": "128.0.0.0", "SubnetMask": "128.0.0.0"],
+                ["DestinationAddress": "10.44.0.0", "SubnetMask": "255.255.0.0"],
+            ],
+        ]
+        XCTAssertEqual(
+            WireGuardBypass.exceptions(mixedServices, resolverDirectory: directory),
+            WireGuardBypass.local + ["10.44.0.0/16"]
+        )
+    }
+
     func testQueuedUpdateWaitsForRejectionThenAppliesStop() async throws {
         let files = try XCTUnwrap(files)
         let firstPoll = expectation(description: "first request published")

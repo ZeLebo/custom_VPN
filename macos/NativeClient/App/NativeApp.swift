@@ -253,15 +253,22 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate, 
     private var item: NSStatusItem?
     private var detachedWindow: NSWindow?
     private var iconUpdate: AnyCancellable?
+    private var appearanceUpdate: AnyCancellable?
+    private var currentAppearance: NSAppearance?
+    private var terminationReplied = false
 
     init(dashboard: NativeDashboard) { self.dashboard = dashboard }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.mainMenu = makeMainMenu()
+
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.target = self
         item.button?.action = #selector(toggleMenu)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         self.item = item
+        applyStatusIcon(connected: false, mode: "rule")
+
         iconUpdate = dashboard.menu.$state
             .map { state -> String in
                 let connected = state?.vpnRunning == true
@@ -272,12 +279,25 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate, 
             .sink { [weak self] token in
                 let connected = token.hasPrefix("on:")
                 let mode = connected ? String(token.dropFirst(3)) : "rule"
-                self?.item?.button?.image = Self.statusImage(connected: connected, mode: mode)
+                self?.applyStatusIcon(connected: connected, mode: mode)
             }
+
+        appearanceUpdate = dashboard.menu.$state
+            .map { $0?.appearance ?? "system" }
+            .removeDuplicates()
+            .sink { [weak self] mode in
+                self?.applyAppearance(mode)
+            }
+
+        dashboard.onModalPanelStateChange = { [weak self] isPresenting in
+            guard let self else { return }
+            self.popover.behavior = isPresenting ? .applicationDefined : .transient
+        }
 
         contextMenu.delegate = self
         popover.behavior = .transient
         popover.delegate = self
+        popover.appearance = currentAppearance
         popover.contentViewController = NSHostingController(rootView: NativeStudioView(dashboard: dashboard, isDetached: false) { [weak self] in
             self?.openDetachedWindow()
         })
@@ -285,36 +305,104 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate, 
         dashboard.startIfRequested()
     }
 
+    private func makeMainMenu() -> NSMenu {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: "CustomVPN")
+        appMenu.addItem(withTitle: "Выйти из CustomVPN", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        return mainMenu
+    }
+
+    private func applyAppearance(_ mode: String) {
+        let appearance: NSAppearance?
+        switch mode {
+        case "light": appearance = NSAppearance(named: .aqua)
+        case "dark": appearance = NSAppearance(named: .darkAqua)
+        default: appearance = nil
+        }
+        currentAppearance = appearance
+        popover.appearance = appearance
+        detachedWindow?.appearance = appearance
+    }
+
+    private func applyStatusIcon(connected: Bool, mode: String) {
+        guard let button = item?.button else { return }
+        if let image = Self.statusImage(connected: connected, mode: mode) {
+            button.image = image
+            button.title = ""
+            item?.length = NSStatusItem.squareLength
+        } else {
+            button.image = nil
+            button.title = "VPN"
+            item?.length = NSStatusItem.variableLength
+        }
+    }
+
     static func statusImage(connected: Bool, mode: String = "rule") -> NSImage? {
-        let name: String
+        let candidates: [String]
         if !connected {
-            name = "shield.slash"
+            candidates = ["shield.slash", "shield", "network"]
         } else {
             switch mode {
-            case "global": name = "shield.fill"
-            case "direct": name = "arrow.triangle.branch"
-            default: name = "shield.lefthalf.filled"
+            case "global": candidates = ["shield.fill", "shield", "globe"]
+            case "direct": candidates = ["arrow.triangle.branch", "arrow.right.circle", "network"]
+            default: candidates = ["shield.lefthalf.filled", "shield", "lock.shield"]
             }
         }
-        let image = NSImage(systemSymbolName: name, accessibilityDescription: "CustomVPN")?
-            .withSymbolConfiguration(.init(scale: .large))
-        image?.isTemplate = true
-        return image
+        for name in candidates {
+            if let image = NSImage(systemSymbolName: name, accessibilityDescription: "CustomVPN")?
+                .withSymbolConfiguration(.init(scale: .large)) {
+                image.isTemplate = true
+                return image
+            }
+        }
+        return nil
     }
 
     @objc private func toggleMenu() {
         guard let button = item?.button else { return }
         if let event = NSApp.currentEvent, event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
+            if popover.isShown { popover.performClose(nil) }
             NSMenu.popUpContextMenu(contextMenu, with: event, for: button)
             return
         }
-        if let window = detachedWindow, window.isVisible {
+        if let window = detachedWindow, window.isVisible || window.isMiniaturized {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
+            updateVisibility()
             return
         }
         if popover.isShown { popover.performClose(nil) }
         else {
+            NSApp.activate(ignoringOtherApps: true)
             dashboard.menu.refresh(opened: true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .maxY)
             popover.contentViewController?.view.window?.makeKey()
@@ -324,7 +412,10 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate, 
 
     private func openDetachedWindow() {
         if popover.isShown { popover.performClose(nil) }
-        if let existing = detachedWindow {
+        if let existing = detachedWindow, existing.isVisible || existing.isMiniaturized {
+            if existing.isMiniaturized {
+                existing.deminiaturize(nil)
+            }
             NSApp.activate(ignoringOtherApps: true)
             existing.makeKeyAndOrderFront(nil)
             updateVisibility()
@@ -339,6 +430,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate, 
         window.title = "CustomVPN"
         window.titlebarAppearsTransparent = true
         window.isReleasedWhenClosed = false
+        window.appearance = currentAppearance
         window.delegate = self
         window.contentViewController = NSHostingController(rootView: NativeStudioView(dashboard: dashboard, isDetached: true))
         window.setContentSize(Self.menuSize)
@@ -351,14 +443,21 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate, 
     }
 
     private func updateVisibility() {
-        let visible = popover.isShown || (detachedWindow?.isVisible == true)
+        let detachedVisible = detachedWindow.map { $0.isVisible && !$0.isMiniaturized } ?? false
+        let visible = popover.isShown || detachedVisible
         dashboard.setUIVisible(visible)
     }
 
     func popoverDidShow(_ notification: Notification) { updateVisibility() }
     func popoverDidClose(_ notification: Notification) { updateVisibility() }
+    func windowDidMiniaturize(_ notification: Notification) { updateVisibility() }
+    func windowDidDeminiaturize(_ notification: Notification) { updateVisibility() }
     func windowWillClose(_ notification: Notification) {
-        DispatchQueue.main.async { [weak self] in self?.updateVisibility() }
+        if let window = notification.object as? NSWindow, window === detachedWindow {
+            window.contentViewController = nil
+            detachedWindow = nil
+        }
+        updateVisibility()
     }
 
     // MARK: - Rich Right-Click Menu
@@ -433,9 +532,20 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate, 
     @objc private func quitApplication() { NSApplication.shared.terminate(nil) }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        Task {
-            let stopped = await dashboard.shutdown()
-            sender.reply(toApplicationShouldTerminate: stopped)
+        terminationReplied = false
+        let replyOnce: (Bool) -> Void = { [weak self] shouldTerminate in
+            guard let self, !self.terminationReplied else { return }
+            self.terminationReplied = true
+            sender.reply(toApplicationShouldTerminate: shouldTerminate)
+        }
+        let timeoutTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
+            replyOnce(true)
+        }
+        Task { @MainActor in
+            let stopped = await self.dashboard.shutdown()
+            timeoutTask.cancel()
+            replyOnce(stopped)
         }
         return .terminateLater
     }

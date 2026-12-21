@@ -108,7 +108,7 @@ public struct CoreEngine: Sendable {
     }
 
     public func profileJSON(at localCopy: URL) async throws -> Data {
-        let response = try await session.request("getConfig", payload: localCopy.path)
+        let response = try await session.request("getConfig", payload: localCopy.path, timeout: 30)
         let envelope = try JSONSerialization.jsonObject(with: response) as? [String: Any]
         guard let config = envelope?["data"] as? [String: Any] else { throw EngineError.invalidConfig }
         return try JSONSerialization.data(withJSONObject: config)
@@ -172,17 +172,22 @@ public struct CoreEngine: Sendable {
                 "asyncTestDelay",
                 payloads: payloads,
                 timeout: 10.0
-            ) { index, data in
+            ) { index, result in
                 guard index < batch.count else { return }
-                let value = Self.decodeDelay(from: data)
+                let value = Self.decodeDelay(from: result)
                 onResult?(batch[index], value)
             }
-            for (index, data) in responses.enumerated() {
-                results[batch[index]] = Self.decodeDelay(from: data)
+            for (index, result) in responses.enumerated() {
+                results[batch[index]] = Self.decodeDelay(from: result)
             }
             start = end
         }
         return results
+    }
+
+    private static func decodeDelay(from result: Result<Data, CoreSessionError>) -> Int? {
+        guard case .success(let data) = result else { return nil }
+        return decodeDelay(from: data)
     }
 
     private static func decodeDelay(from data: Data) -> Int? {
