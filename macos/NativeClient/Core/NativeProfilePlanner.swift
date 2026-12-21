@@ -10,7 +10,8 @@ public enum NativeProfilePlanner {
     public static func prepare(
         main: Data, reserve: Data?, state: NativeProfileState, home: URL,
         mode: String? = nil, zapretAvailable: Bool = false, zapretRunning: Bool = false,
-        automatic: Bool = false, manualRoutes: [String: String] = [:], scriptsEvaluated: Bool = false
+        automatic: Bool = false, manualRoutes: [String: String] = [:], scriptsEvaluated: Bool = false,
+        blockAds: Bool = false
     ) throws -> Prepared {
         guard let profile = state.mainProfile else { throw Failure.missingProfile }
         let legacy = try dictionary(state.legacyConfigJSON)
@@ -47,7 +48,8 @@ public enum NativeProfilePlanner {
         config = try NativeRouting.compose(
             configuration: config, siteRules: sites, appRules: apps,
             onlyListed: state.appRulesOnlyListed, zapretAvailable: zapretAvailable, zapretRunning: zapretRunning,
-            automatic: automatic, manualRoutes: manualRoutes, dependencies: dictionary(state.siteDependenciesJSON)
+            automatic: automatic, manualRoutes: manualRoutes, dependencies: dictionary(state.siteDependenciesJSON),
+            blockAds: blockAds
         )
         let selected = ReserveProfileMerge.selections(main: profile.selectedMap, reserve: state.reserveSlot.enabled ? state.reserveSlot.selectedMap : [:])
         let selections = try NativeRouting.routingSelections(configuration: config, saved: selected, siteRules: sites)

@@ -762,4 +762,55 @@ final class NativeRoutingTests: XCTestCase {
         XCTAssertThrowsError(try NativeRouting.normalizeSiteDomain("https://user:pass@example.com"))
         XCTAssertThrowsError(try NativeRouting.normalizeSiteDomain("example.com,DIRECT"))
     }
+
+    func testBlockAdsRulePlacementAndDefaultOff() throws {
+        let withAdBlock = try NativeRouting.compose(
+            configuration: mergedReserveConfig(),
+            siteRules: [
+                ["domain": "allow-ads.example.com", "route": "direct"],
+            ],
+            appRules: [
+                ["app": "/Applications/Watched.app", "route": "reserve"],
+            ],
+            onlyListed: false,
+            zapretAvailable: true,
+            zapretRunning: true,
+            automatic: true,
+            manualRoutes: [:],
+            dependencies: [
+                "allow-ads.example.com": ["hosts": ["dep.example.com"]],
+            ],
+            blockAds: true
+        )
+        let r = rules(in: withAdBlock)
+        let siteIdx = try XCTUnwrap(r.firstIndex(of: "DOMAIN-SUFFIX,allow-ads.example.com,DIRECT"))
+        let ytIdx = try XCTUnwrap(r.firstIndex(of: "DOMAIN-SUFFIX,youtube.com,Zapret YouTube"))
+        let adBlockIdx = try XCTUnwrap(r.firstIndex(of: "GEOSITE,category-ads-all,REJECT"))
+        let appIdx = try XCTUnwrap(r.firstIndex(of: "PROCESS-PATH-WILDCARD,/Applications/Watched.app/*,\(NativeRouting.reserveVpnGroup)"))
+        let depIdx = try XCTUnwrap(r.firstIndex(of: "DOMAIN,dep.example.com,DIRECT"))
+        let matchIdx = try XCTUnwrap(r.firstIndex(of: "MATCH,Proxy"))
+
+        XCTAssertLessThan(siteIdx, ytIdx)
+        XCTAssertLessThan(ytIdx, adBlockIdx)
+        XCTAssertLessThan(adBlockIdx, appIdx)
+        XCTAssertLessThan(appIdx, depIdx)
+        XCTAssertLessThan(depIdx, matchIdx)
+
+        // Rule tester must ignore GEOSITE cleanly and still match surrounding rules.
+        XCTAssertEqual(NativeRouting.matchRule(query: "allow-ads.example.com", in: r)?.target, "DIRECT")
+        XCTAssertEqual(NativeRouting.matchRule(query: "/Applications/Watched.app/Contents/MacOS/Watched", in: r)?.target, NativeRouting.reserveVpnGroup)
+        XCTAssertEqual(NativeRouting.matchRule(query: "other.example.org", in: r)?.target, "Proxy")
+
+        let withoutAdBlock = try NativeRouting.compose(
+            configuration: mergedReserveConfig(),
+            siteRules: [["domain": "allow-ads.example.com", "route": "direct"]],
+            appRules: [["app": "/Applications/Watched.app", "route": "reserve"]],
+            onlyListed: false,
+            zapretAvailable: false,
+            zapretRunning: false,
+            automatic: false,
+            manualRoutes: [:]
+        )
+        XCTAssertFalse(rules(in: withoutAdBlock).contains("GEOSITE,category-ads-all,REJECT"))
+    }
 }

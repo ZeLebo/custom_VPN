@@ -80,6 +80,7 @@ final class NativeDashboard: ObservableObject {
         screen.startPage = preferences.string(forKey: "startPage") ?? "home"
         screen.page = screen.startPage
         screen.tun = preferences.bool(forKey: "useTun")
+        screen.blockAds = preferences.object(forKey: "blockAds") as? Bool ?? true
         screen.automatic = preferences.bool(forKey: "automatic")
         if let savedMode = preferences.string(forKey: "outboundMode"),
            ["rule", "global", "direct"].contains(savedMode) {
@@ -352,6 +353,12 @@ final class NativeDashboard: ObservableObject {
             do { try await reconfigureIfRunning() }
             catch { screen.tun = previous; throw error }
             preferences.set(screen.tun, forKey: "useTun")
+        case "blockAds":
+            let previous = screen.blockAds
+            screen.blockAds = value as? Bool ?? false
+            do { try await reconfigureIfRunning() }
+            catch { screen.blockAds = previous; throw error }
+            preferences.set(screen.blockAds, forKey: "blockAds")
         case "zapret", "strategy", "ipset", "applyLists":
             try await updateZapret(action, value: value, state: state)
         case "openLists":
@@ -1079,7 +1086,7 @@ final class NativeDashboard: ObservableObject {
             main: primary, reserve: profileData.dropFirst().first, state: state, home: directory, mode: mode,
             zapretAvailable: screen.zapretAvailable, zapretRunning: screen.zapretRunning,
             automatic: screen.automatic, manualRoutes: ["YouTube": "vpn", "Discord": "vpn"].merging(screen.manualRoutes) { _, selected in selected },
-            scriptsEvaluated: script != nil
+            scriptsEvaluated: script != nil, blockAds: screen.blockAds
         )
         try Task.checkCancellation()
         if let expectedIntent {

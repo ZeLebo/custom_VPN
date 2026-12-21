@@ -12,6 +12,7 @@ struct NativeMenuState: Decodable {
     let zapretAvailable, zapretKnown, zapretRunning, zapretBusy: Bool
     let mode: String
     let systemProxy, tun, automatic, rulesBusy, routeBusy, nodeBusy, checking, testing: Bool
+    let blockAds: Bool?
     let pingingSlot: String?
     let progress, strategy, strategyTitle, ipset: String
     let strategies: [MenuOption]

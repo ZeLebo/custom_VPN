@@ -244,7 +244,8 @@ public enum NativeRouting {
         zapretRunning: Bool,
         automatic: Bool,
         manualRoutes: [String: String],
-        dependencies: [String: Any] = [:]
+        dependencies: [String: Any] = [:],
+        blockAds: Bool = false
     ) throws -> [String: Any] {
         var output = configuration
         let profileRules = extractProfileRules(from: configuration)
@@ -443,12 +444,16 @@ public enum NativeRouting {
         finalRules.reserveCapacity(
             composedSiteRules.count
                 + composedServiceRules.count
+                + (blockAds ? 1 : 0)
                 + patchedAppRules.count
                 + dependencyRules.count
                 + (onlyListed ? 1 : profileRules.count)
         )
         finalRules.append(contentsOf: composedSiteRules)
         finalRules.append(contentsOf: composedServiceRules)
+        if blockAds {
+            finalRules.append("GEOSITE,category-ads-all,REJECT")
+        }
         finalRules.append(contentsOf: patchedAppRules)
         finalRules.append(contentsOf: dependencyRules)
         if onlyListed {

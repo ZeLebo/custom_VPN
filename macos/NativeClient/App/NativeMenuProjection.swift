@@ -17,6 +17,7 @@ struct NativeMenuProjection {
     var connectionStartedAt: TimeInterval?
     var systemProxy = false
     var tun = false
+    var blockAds = true
     var busy = false
     var zapretAvailable = false
     var zapretRunning = false
@@ -44,7 +45,7 @@ struct NativeMenuProjection {
             "page": page, "vpnRunning": isRunning, "vpnBusy": busy,
             "elapsed": "", "connectionStartedAt": connectionStartedAt as Any? ?? NSNull(),
             "zapretAvailable": zapretAvailable, "zapretKnown": zapretAvailable, "zapretRunning": zapretRunning, "zapretBusy": false,
-            "mode": mode, "systemProxy": systemProxy, "tun": tun, "automatic": automatic,
+            "mode": mode, "systemProxy": systemProxy, "tun": tun, "blockAds": blockAds, "automatic": automatic,
             "rulesBusy": busy, "routeBusy": false, "nodeBusy": pingingSlot != nil, "pingingSlot": optional(pingingSlot), "checking": false, "testing": false,
             "progress": "", "strategy": strategy, "strategyTitle": strategies.first { $0["id"] == strategy }?["name"] ?? strategy, "ipset": ipset,
             "strategies": strategies, "zapretMaintenance": false, "scores": [], "best": [],

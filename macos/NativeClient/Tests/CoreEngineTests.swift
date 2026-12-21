@@ -196,6 +196,64 @@ final class CoreEngineTests: XCTestCase {
         }
         await check.close()
     }
+
+    func testRealCoreAcceptsBlockAdsGeositeRuleWithBundledGeoSite() async throws {
+        guard let executablePath = ProcessInfo.processInfo.environment["CUSTOMVPN_TEST_CORE"] else {
+            throw XCTSkip("Set CUSTOMVPN_TEST_CORE to the non-privileged workspace core")
+        }
+        let executable = URL(fileURLWithPath: executablePath)
+        let repoGeoData = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("assets/data", isDirectory: true)
+        let geoSource = CoreEngine.bundledGeoData(for: executable) ?? repoGeoData
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("CoreEngineAdBlock-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: home) }
+        try CoreEngine.prepareGeoData(from: geoSource, in: home)
+
+        let engine = try await CoreEngine.launch(executable: executable, homeDirectory: home)
+        do {
+            let config = try NativeRouting.compose(
+                configuration: [
+                    "mode": "rule",
+                    "log-level": "error",
+                    "allow-lan": false,
+                    "mixed-port": 0,
+                    "tun": ["enable": false],
+                    "geox-url": [
+                        "geosite": "http://127.0.0.1:1/geosite",
+                        "geoip": "http://127.0.0.1:1/geoip",
+                        "mmdb": "http://127.0.0.1:1/mmdb",
+                        "asn": "http://127.0.0.1:1/asn",
+                    ],
+                    "proxy-groups": [
+                        ["name": "Proxy", "type": "select", "proxies": ["DIRECT", "REJECT"]],
+                    ],
+                    "rule": ["MATCH,Proxy"],
+                ],
+                siteRules: [["domain": "example.com", "route": "direct"]],
+                appRules: [],
+                onlyListed: false,
+                zapretAvailable: false,
+                zapretRunning: false,
+                automatic: false,
+                manualRoutes: [:],
+                blockAds: true
+            )
+            let compiledRules = try XCTUnwrap(config["rule"] as? [String])
+            XCTAssertTrue(compiledRules.contains("GEOSITE,category-ads-all,REJECT"))
+            try await engine.configure(JSONSerialization.data(withJSONObject: config))
+            let proxies = try await engine.proxies()
+            XCTAssertNotNil(proxies["Proxy"])
+        } catch {
+            await engine.close()
+            throw error
+        }
+        await engine.close()
+    }
 }
 
 private final class LockedDelayMap: @unchecked Sendable {

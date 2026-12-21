@@ -321,16 +321,12 @@ struct NativeStudioView: View {
     private func tabContent(_ s: NativeMenuState) -> some View {
         switch selectedTab {
         case .overview:
-            GeometryReader { geo in
-                ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        overviewTab(s)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .frame(width: geo.size.width, alignment: .topLeading)
-                    .frame(minHeight: geo.size.height, alignment: .topLeading)
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    overviewTab(s)
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
             }
         case .servers:
             serversTab(s)
@@ -429,9 +425,7 @@ struct NativeStudioView: View {
             }
         )
 
-        Spacer(minLength: 0)
-
-        // Utility / debug actions pinned to the bottom of the overview screen
+        // Utility / debug actions at the bottom of the overview screen
         HStack(spacing: 8) {
             quickActionButton("Терминал", icon: Self.safeSymbol("terminal", fallback: "chevron.right.square"), disabled: !s.vpnRunning) {
                 dashboard.copyTerminalProxy()
@@ -461,7 +455,7 @@ struct NativeStudioView: View {
                     .minimumScaleFactor(0.85)
             }
             .padding(.horizontal, 8)
-            .frame(maxWidth: .infinity, minHeight: 30)
+            .frame(maxWidth: .infinity, minHeight: 33)
             .background(active ? accent.opacity(0.14) : surfaceCard, in: RoundedRectangle(cornerRadius: DS.controlRadius + 1))
             .overlay {
                 RoundedRectangle(cornerRadius: DS.controlRadius + 1)
@@ -503,7 +497,7 @@ struct NativeStudioView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.vertical, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(active ? tint.opacity(0.13) : surfaceCard, in: RoundedRectangle(cornerRadius: DS.cardRadius))
             .overlay {
@@ -524,7 +518,7 @@ struct NativeStudioView: View {
         let selectedNode = slot.groups.flatMap(\.servers).first { $0.selected }
         let serverLabel = (selectedNode?.label ?? slot.server)?.replacingOccurrences(of: "RESERV / ", with: "")
 
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text(slot.name)
                     .font(.system(size: 10, weight: .bold))
@@ -602,7 +596,7 @@ struct NativeStudioView: View {
                             .foregroundStyle(.tertiary)
                     }
                     .padding(.horizontal, 10)
-                    .frame(maxWidth: .infinity, minHeight: 32)
+                    .frame(maxWidth: .infinity, minHeight: 36)
                     .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: DS.controlRadius))
                     .contentShape(Rectangle())
                 }
@@ -617,8 +611,8 @@ struct NativeStudioView: View {
                 profileUsageCompact(profile)
             }
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .background(surfaceCard, in: RoundedRectangle(cornerRadius: 12))
         .overlay {
             RoundedRectangle(cornerRadius: 12)
@@ -681,7 +675,7 @@ struct NativeStudioView: View {
                     .lineLimit(1)
             }
             .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: 32)
+            .frame(maxWidth: .infinity, minHeight: 36)
             .background(surfaceCard, in: RoundedRectangle(cornerRadius: DS.controlRadius))
             .overlay { RoundedRectangle(cornerRadius: DS.controlRadius).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1) }
             .contentShape(Rectangle())
@@ -1358,6 +1352,26 @@ struct NativeStudioView: View {
 
         // Section: Network & Privacy (friendly toggles instead of raw JSON!)
         settingsCard("Сеть и приватность") {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Блокировка рекламы")
+                        .font(.system(size: 12))
+                    Text("Режет баннеры и трекеры (GeoSite: category-ads-all)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 6)
+                Toggle("Блокировка рекламы", isOn: Binding(
+                    get: { s.blockAds ?? true },
+                    set: { model.send("blockAds", value: $0) }
+                ))
+                .labelsHidden()
+                .toggleStyle(AccentSwitchStyle(accent: accent))
+                .disabled(s.rulesBusy || model.busy.contains("blockAds"))
+            }
+            .padding(.vertical, 6)
+            Divider()
             settingsRow("IPv6") {
                 Toggle("", isOn: Binding(
                     get: { dashboard.networkFlags["ipv6"] ?? true },
@@ -2096,7 +2110,7 @@ private struct OverviewStatusFooterView: View {
     var body: some View {
         let total = telemetry.connections.count
         let direct = telemetry.connections.filter(\.isDirect).count
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 7) {
             Button(action: onOpenInspector) {
                 HStack(spacing: 7) {
                     Image(systemName: "waveform.path.ecg")
@@ -2116,7 +2130,7 @@ private struct OverviewStatusFooterView: View {
                     }
                     Spacer(minLength: 4)
                     if let port = localPort {
-                        Text(":\(port)")
+                        Text(":\(String(port))")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
@@ -2147,7 +2161,7 @@ private struct OverviewStatusFooterView: View {
                                     .lineLimit(1)
                             }
                             .padding(.horizontal, 9)
-                            .frame(maxWidth: .infinity, minHeight: 28)
+                            .frame(maxWidth: .infinity, minHeight: 32)
                             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
                             .contentShape(Rectangle())
                         }
@@ -2169,8 +2183,8 @@ private struct OverviewStatusFooterView: View {
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
         .background(surfaceCard, in: RoundedRectangle(cornerRadius: 11))
         .overlay {
             RoundedRectangle(cornerRadius: 11)
